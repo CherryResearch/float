@@ -2,23 +2,30 @@ import sys
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch):
+def client(tmp_path):
     backend_dir = Path(__file__).resolve().parents[2]
     if str(backend_dir) not in sys.path:
         sys.path.insert(0, str(backend_dir))
 
-    from app.main import app
+    from app.base_services import MemoryManager
+    from app.routes import router
+    from app.utils.event_broker import EventBroker
 
-    # Keep tests isolated from the repo's real data/ folder.
-    mgr = app.state.memory_manager
-    monkeypatch.setattr(mgr, "_store_path", tmp_path / "memory.json", raising=False)
-    mgr.store = {}
-
-    return TestClient(app)
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.state.memory_manager = MemoryManager(
+        {"memory_store_path": tmp_path / "memory.sqlite3"}
+    )
+    app.state.thought_broker = EventBroker()
+    app.state.config = {}
+    # Both WebSockets and the HTTP publisher share this client's event loop.
+    with TestClient(app) as test_client:
+        yield test_client
 
 
 @pytest.mark.asyncio

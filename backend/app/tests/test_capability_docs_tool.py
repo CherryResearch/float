@@ -12,6 +12,12 @@ def add_backend_to_sys_path():
         sys.path.insert(0, backend_dir)
 
 
+@pytest.fixture(autouse=True)
+def isolate_workflow_data_root(tmp_path, monkeypatch):
+    # Local overrides belong to this test, not the runner's configured store.
+    monkeypatch.setenv("FLOAT_DATA_DIR", str(tmp_path / "data"))
+
+
 def _sign(tool_name: str, payload: dict) -> str:
     from app.tools.capability_docs import _normalize_scope
     from app.utils import generate_signature
@@ -137,6 +143,26 @@ def test_read_capability_docs_searches_function_descriptions(tmp_path, monkeypat
     assert result["action"] == "search"
     assert result["count"] == 1
     assert result["docs"][0]["id"] == "function_descriptions:memory"
+
+
+def test_capability_search_continues_after_a_document_disappears(tmp_path, monkeypatch):
+    from app.tools import capability_docs
+
+    available = tmp_path / "guide.md"
+    available.write_text("Read the steps here.", encoding="utf-8")
+    entries = [
+        {"id": path.stem, "full_path": str(path)}
+        for path in [tmp_path / "removed.md", available]
+    ]
+    monkeypatch.setattr(capability_docs, "_all_docs", lambda scope: entries)
+    args = {"action": "search", "query": "steps", "limit": 1}
+    result = capability_docs.read_capability_docs(
+        user="tester", signature=_sign("read_capability_docs", args), **args
+    )
+
+    assert result["count"] == 1
+    assert result["docs"][0]["id"] == "guide"
+    assert result["docs"][0]["match_line"] == 1
 
 
 def test_read_capability_docs_reads_local_skill_override(tmp_path, monkeypatch):

@@ -8,9 +8,9 @@ import React, {
 } from "react";
 import "./style.css"; // Global styles
 import "./styles/theme.css";
-import "@livekit/components-styles";
 import axios from "axios";
 import { ensureServiceWorker } from "./utils/push";
+import { normalizeSpeakerVolume } from "./utils/liveVoiceSession";
 import { useUserSettingsSync } from "./hooks/useUserSettingsSync";
 import {
   clearMissingConversationHydrationState,
@@ -28,6 +28,7 @@ import {
 } from "./utils/proxy";
 import { buildHistoryFromConversation } from "./utils/conversationHistory";
 import { shouldRefreshProviderModels } from "./utils/providerProbe";
+import { normalizeServerPresets } from "./utils/serverPresets";
 import { isGptOssModel, isLocalRuntimeEntry } from "./utils/modelUtils";
 import ReactDOM from "react-dom/client";
 import App from "./components/App"; // Clean import path
@@ -184,9 +185,21 @@ const applyBackendRuntimeSelection = (prev, data = {}) => {
     next.serverUrl = data.server_url;
     changed = true;
   }
+  if (typeof data.server_preset_id === "string" && data.server_preset_id !== prev.serverPresetId) {
+    next.serverPresetId = data.server_preset_id;
+    changed = true;
+  }
   const incomingTransformer =
     typeof data.transformer_model === "string" ? data.transformer_model.trim() : "";
-  if (nextBackendMode === "local" && incomingTransformer) {
+  if (nextBackendMode === "local" && isLocalRuntimeEntry(data.local_provider) &&
+    (!incomingTransformer || isLocalRuntimeEntry(incomingTransformer))) {
+    const provider = data.local_provider.trim().toLowerCase();
+    if (prev.localModel !== provider || prev.transformerModel !== "") {
+      next.localModel = provider;
+      next.transformerModel = "";
+      changed = true;
+    }
+  } else if (nextBackendMode === "local" && incomingTransformer) {
     if (incomingTransformer !== prev.localModel) {
       next.localModel = incomingTransformer;
       changed = true;
@@ -200,7 +213,7 @@ const applyBackendRuntimeSelection = (prev, data = {}) => {
     }
   } else if (
     nextBackendMode === "server" &&
-    incomingTransformer &&
+    typeof data.transformer_model === "string" &&
     !isLocalRuntimeEntry(incomingTransformer) &&
     incomingTransformer !== prev.transformerModel
   ) {
@@ -237,7 +250,7 @@ export const GlobalProvider = ({ children }) => {
     const storedBackendMode = normalizeBackendMode(storedBackendModeRaw);
     const storedApiModel = localStorage.getItem("apiModel") || "chat-latest";
     const storedLocalModel =
-      localStorage.getItem("localModel") || "mistral:7b";
+      localStorage.getItem("localModel") || "";
     const storedTransformerModel =
       localStorage.getItem("transformerModel") || "";
     const storedStaticModel =
@@ -299,8 +312,7 @@ export const GlobalProvider = ({ children }) => {
       localStorage.getItem("preferredCameraDeviceId") || "";
     const storedMicInputGain =
       parseFloat(localStorage.getItem("micInputGain") || "1") || 1;
-    const storedOutputVolume =
-      parseFloat(localStorage.getItem("outputVolume") || "1") || 1;
+    const storedOutputVolume = normalizeSpeakerVolume(localStorage.getItem("outputVolume"));
     const storedVisionModel =
       localStorage.getItem("visionModel") || "google/paligemma2-3b-pt-224";
     const storedMaxContextLength =
@@ -364,6 +376,9 @@ export const GlobalProvider = ({ children }) => {
       registeredLocalModels: [],
       serverModelDetails: [],
       serverInventorySource: "",
+      serverLoadedModel: "",
+      serverPresets: [],
+      serverPresetId: "",
       localModel: storedLocalModel,
       transformerModel: storedTransformerModel,
       staticModel: storedStaticModel,
@@ -385,7 +400,7 @@ export const GlobalProvider = ({ children }) => {
       preferredMicDeviceId: storedPreferredMicDeviceId,
       preferredCameraDeviceId: storedPreferredCameraDeviceId,
       micInputGain: Math.min(2, Math.max(0.25, storedMicInputGain)),
-      outputVolume: Math.min(1.5, Math.max(0, storedOutputVolume)),
+      outputVolume: storedOutputVolume,
       visionModel: storedVisionModel,
       maxContextLength: storedMaxContextLength,
       kvCache: storedKvCache,
@@ -937,7 +952,7 @@ export const GlobalProvider = ({ children }) => {
   useEffect(() => {
     localStorage.setItem(
       "outputVolume",
-      String(Math.min(1.5, Math.max(0, Number(state.outputVolume) || 1))),
+      String(normalizeSpeakerVolume(state.outputVolume)),
     );
   }, [state.outputVolume]);
 
@@ -1060,6 +1075,13 @@ export const GlobalProvider = ({ children }) => {
           if (runtimeSelection !== prev) {
             Object.assign(next, runtimeSelection);
             changed = true;
+          }
+          if (Array.isArray(data.server_presets)) {
+            const presets = normalizeServerPresets(data.server_presets);
+            if (JSON.stringify(presets) !== JSON.stringify(prev.serverPresets)) {
+              next.serverPresets = presets;
+              changed = true;
+            }
           }
           const incomingHarmonyMode = normalizeHarmonyFormatMode(
             data.harmony_format_mode ??

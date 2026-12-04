@@ -71,6 +71,42 @@ afterEach(() => {
 });
 
 describe("persisted user preferences", () => {
+  it("starts without an invented local model and hydrates public runtime profiles", async () => {
+    const originalGet = requests.get.getMockImplementation();
+    requests.get.mockImplementation((url, ...args) => url === "/api/settings" ? Promise.resolve({ data: {
+      mode: "server", transformer_model: "", server_url: "https://tinker.example/v1", server_preset_id: "tinker",
+      server_presets: [{ id: "tinker", name: "TML", provider: "tinker", base_url: "https://tinker.example/v1", api_key: "secret-not-for-state" }],
+    } }) : originalGet(url, ...args));
+    localStorage.setItem("transformerModel", "stale-model");
+    await mount();
+    expect(preferences().localModel).toBe("");
+    expect(preferences().transformerModel).toBe("");
+    expect(preferences().serverPresetId).toBe("tinker");
+    expect(preferences().serverPresets[0]).toMatchObject({ id: "tinker", name: "TML" });
+    expect(JSON.stringify(preferences())).not.toContain("secret-not-for-state");
+  });
+
+  it("hydrates a saved provider selection after its obsolete transformer model was cleared", async () => {
+    const originalGet = requests.get.getMockImplementation();
+    requests.get.mockImplementation((url, ...args) => url === "/api/settings" ? Promise.resolve({ data: {
+      mode: "local", local_provider: "lmstudio", transformer_model: "",
+    } }) : originalGet(url, ...args));
+    localStorage.setItem("transformerModel", "obsolete-model");
+    await mount();
+    expect(preferences().localModel).toBe("lmstudio");
+    expect(preferences().transformerModel).toBe("");
+  });
+
+  it("preserves a concrete direct-local model despite the default provider setting", async () => {
+    const originalGet = requests.get.getMockImplementation();
+    requests.get.mockImplementation((url, ...args) => url === "/api/settings" ? Promise.resolve({ data: {
+      mode: "local", local_provider: "lmstudio", transformer_model: "gemma-local",
+    } }) : originalGet(url, ...args));
+    await mount();
+    expect(preferences().localModel).toBe("gemma-local");
+    expect(preferences().transformerModel).toBe("gemma-local");
+  });
+
   it("keeps autosave disabled after a failed read, then retries without losing edits", async () => {
     let available = false;
     readSettings = () => available

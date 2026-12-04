@@ -211,6 +211,46 @@ def test_local_http_continuation_receives_complete_graph_payload(
     assert seen["payload"][0]["result"]["data"] == complete_result
 
 
+@pytest.mark.parametrize("bound", ["roles", "bytes"])
+def test_prior_and_current_graph_results_share_aggregate_input_limit(runtime, bound):
+    from app.main import app
+
+    client, _manager = runtime
+    current = seed_turn()
+    result = (
+        {"claims": [{"roles": [{"value": i} for i in range(501)]}]}
+        if bound == "roles"
+        else {"claims": [{"roles": [{"value": "中" * 45000}]}]}
+    )
+    current["result"] = graph_event(result)["result"]
+    prior = {**current, "id": "graph-earlier"}
+    app.state.pending_tools[prior["id"]] = prior
+    routes._append_tool_event_to_conversation(
+        SESSION,
+        "m1",
+        "graph.query",
+        prior["args"],
+        prior["result"],
+        "invoked",
+        request_id=prior["id"],
+        mode="local",
+    )
+    # Each result fits alone; the provider must not receive their oversized sum.
+    assert graph_json(routes._tool_events_prompt_text([prior]))
+    assert graph_json(routes._tool_events_prompt_text([current]))
+    response = client.post(
+        "/chat/continue",
+        json={
+            "session_id": SESSION,
+            "message_id": "m1",
+            "mode": "local",
+            "tools": [current],
+        },
+    )
+    assert response.status_code == 413
+    assert "no incomplete claims were sent" in response.json()["detail"]
+
+
 def test_http_oversized_graph_prompt_denies_before_model_generation(runtime):
     client, _manager = runtime
     event = seed_turn()

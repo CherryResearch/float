@@ -5,6 +5,7 @@ import {
   normalizeOutputTokenMode,
   outputTokenPayload,
   resolveModelCapabilities,
+  resolveRuntimeContextWindow,
   selectedOutputTokenLimit,
 } from "../generationLimits";
 
@@ -42,10 +43,42 @@ describe("generation limits", () => {
       id: "thinkingmachines/Inkling",
       maxContextLength: 65536,
       maxOutputTokens: 32768,
+      contextWindowSource: "",
       source: "tinker-sdk",
       kind: "",
     });
     expect(formatTokenLimit(65536)).toBe("64K");
     expect(formatTokenLimit(1048576)).toBe("1M");
+  });
+
+  it("uses the tokenizer setting only for direct local inference", () => {
+    const state = { backendMode: "local", localModel: "transformer-model", maxContextLength: 2048 };
+    expect(resolveRuntimeContextWindow(state)).toEqual({ tokens: 2048, source: "Local tokenizer setting" });
+    const managed = { ...state, localModel: "lmstudio" };
+    const runtime = { provider: "lmstudio", model_loaded: true, context_length: 8192 };
+    expect(resolveRuntimeContextWindow(managed).tokens).toBeNull();
+    expect(resolveRuntimeContextWindow(managed, { providerRuntime: runtime }).tokens).toBe(8192);
+    expect(resolveRuntimeContextWindow(managed, { providerRuntime: { ...runtime, provider: "ollama" } }).tokens).toBeNull();
+  });
+
+  it("preserves exact reported context values independent of the custom output limit", () => {
+    const state = {
+      backendMode: "api",
+      apiModel: "selected",
+      apiModelCatalog: [{ id: "selected", context_window: "4194304" }],
+    };
+    expect(resolveRuntimeContextWindow(state).tokens).toBe(4194304);
+    expect(formatTokenLimit(4194304)).toBe("4M");
+    expect(resolveModelCapabilities([{ id: "selected", context_window: "128K" }], "selected").maxContextLength).toBeNull();
+  });
+
+  it("uses the selected server model when several are available", () => {
+    const state = { backendMode: "server", transformerModel: "selected", maxContextLength: 2048 };
+    const serverRuntime = {
+      loaded_model: "other",
+      models: ["other", "selected"],
+      model_details: [{ id: "other", context_window: 4096 }, { id: "selected", context_window: 65536 }],
+    };
+    expect(resolveRuntimeContextWindow(state, { serverRuntime }).tokens).toBe(65536);
   });
 });

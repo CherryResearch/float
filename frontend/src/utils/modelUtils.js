@@ -436,3 +436,11 @@ export const resolveRequestModelForMode = ({
   }
   return api || resolveConcreteModelSelection(local) || resolveConcreteModelSelection(transformer);
 };
+
+export const resolveServerRuntimeModel = (configured, loaded, models) => {
+  const selected = _cleanModelValue(configured);
+  const inInventory = selected && Array.isArray(models) && models.some(
+    (entry) => normalizeModelId(entry) === normalizeModelId(selected),
+  );
+  return inInventory ? selected : _cleanModelValue(loaded) || selected;
+};

@@ -217,8 +217,8 @@ describe("AgentConsole", () => {
     );
     const backgroundRegion = screen.getByRole("region", { name: /background/i });
     expect(
-      within(backgroundRegion).getByTitle("0 active runs, 0 reflections, 0 worker jobs"),
-    ).toHaveTextContent("0 active runs, 0 reflections, 0 worker jobs");
+      within(backgroundRegion).getByTitle("No active work"),
+    ).toHaveTextContent("No active work");
     expect(backgroundRegion.querySelector(".agent-console-pip-row")).not.toBeInTheDocument();
     const runtimePanel = screen.getByRole("heading", { name: /runtime/i }).closest("section");
     expect(runtimePanel?.querySelectorAll(".agent-console-pip")).toHaveLength(3);
@@ -234,7 +234,7 @@ describe("AgentConsole", () => {
     expect(within(backgroundRegion).queryByRole("button", { name: /add background work/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /expand background/i }));
     expect(screen.getByRole("button", { name: /collapse background/i })).toHaveTextContent("-");
-    expect(within(backgroundRegion).getByRole("button", { name: /add background work/i })).toBeInTheDocument();
+    expect(within(backgroundRegion).getByRole("button", { name: /add background work/i })).toHaveTextContent("Add background work");
     fireEvent.click(within(backgroundRegion).getByRole("button", { name: /add background work/i }));
     const promptBox = within(backgroundRegion).getByLabelText(/scheduled prompt/i);
     expect(promptBox).toBeInTheDocument();
@@ -418,6 +418,7 @@ describe("AgentConsole", () => {
           {
             id: "system:background-autonomy",
             label: "background autonomy",
+            provenance: { kind: "background", label: "Background autonomy supervisor" },
             status: "active",
             summary: "basic autonomy, 1 reflection candidate, 0 due scheduled actions.",
             resources: { enabled: true, mode: "basic" },
@@ -459,7 +460,7 @@ describe("AgentConsole", () => {
 
     const backgroundRegion = screen.getByRole("region", { name: /background/i });
     expect(
-      within(backgroundRegion).getByTitle(/2 active runs, 0 reflections, 3 worker jobs/i),
+      within(backgroundRegion).getByTitle(/2 active runs, 3 worker jobs/i),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("heading", { name: /background autonomy/i }),
@@ -521,18 +522,19 @@ describe("AgentConsole", () => {
       />,
     );
 
-    expect(screen.getByRole("heading", { name: /background runner/i })).toBeInTheDocument();
+    const work = screen.getByRole("region", { name: "background" });
+    expect(within(work).getByRole("heading", { name: /background runner/i })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: /celery task chain/i })).not.toBeInTheDocument();
     expect(
       within(screen.getByRole("region", { name: /background/i })).getByTitle(
-        /1 active run, 0 reflections, 0 worker jobs/i,
+        "1 active run",
       ),
     ).toBeInTheDocument();
     expect(
       within(screen.getByRole("region", { name: /background/i }))
         .getByRole("button", { name: /explain background work/i })
         .getAttribute("title"),
-    ).toMatch(/2 prompt\/task runs/i);
+    ).toMatch(/1 prompt\/task run,/i);
     expect(screen.getAllByRole("button", { name: /expand agent card/i })).toHaveLength(1);
     expect(screen.queryByText(/queued the shared background task/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/started the shared background task/i)).not.toBeInTheDocument();
@@ -541,6 +543,89 @@ describe("AgentConsole", () => {
 
     expect(screen.getByText(/queued the shared background task/i)).toBeInTheDocument();
     expect(screen.getByText(/started the shared background task/i)).toBeInTheDocument();
+  });
+
+  it("shows a manual memory update and the review action in one work card", () => {
+    const now = Date.now() / 1000;
+    const entry = { type: "thought", content: "memory upserted: packing-note", timestamp: now };
+    const agents = [
+      { id: "orchestrator", label: "orchestrator", status: "active", summary: entry.content, events: [entry, entry] },
+      {
+        id: "task:memory-consolidation-job-1", label: "Memory consolidation", status: "awaiting_review",
+        provenance: { kind: "memory_consolidation", task_id: "job-1", state: "awaiting_review" },
+        events: [], controls: { available: [] },
+      },
+      { id: "worker:import", label: "Import worker", status: "running", events: [] },
+      { id: "task:branch", label: "Draft conversation", status: "active", provenance: { kind: "fork" }, events: [] },
+    ];
+    renderWithGlobalState(<AgentConsole collapsed={false} agents={agents} backendReady />);
+
+    const work = screen.getByRole("region", { name: "background" });
+    expect(within(work).getByTitle("1 awaiting review, 1 recent update")).toBeInTheDocument();
+    expect(within(work).getByRole("heading", { name: "Memory consolidation" })).toBeInTheDocument();
+    const review = within(work).getByRole("link", { name: "Review memories" });
+    expect(review).toHaveAttribute(
+      "href", "/knowledge?tab=memory&review=consolidation",
+    );
+    const openReview = vi.fn((event) => event.preventDefault());
+    document.addEventListener("click", openReview, { once: true });
+    fireEvent.click(review);
+    document.removeEventListener("click", openReview);
+    expect(openReview).toHaveBeenCalledOnce();
+    const recent = within(work).getByText("Recent updates (1)");
+    expect(recent.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(recent);
+    expect(within(work).getByRole("listitem")).toHaveTextContent("Saved memory packing-note");
+    expect(screen.queryByRole("heading", { name: "orchestrator" })).not.toBeInTheDocument();
+    for (const name of ["Import worker", "Draft conversation"]) {
+      expect(screen.getByRole("heading", { name })).toBeInTheDocument();
+      expect(within(work).queryByRole("heading", { name })).not.toBeInTheDocument();
+    }
+  });
+
+  it("keeps a receipt-only work card closed until opened", () => {
+    const entries = ["itinerary", "booking-copy", "packing-note"].map((key, index) => ({
+      type: "thought", content: `memory upserted: ${key}`, timestamp: index + 1,
+    }));
+    renderWithGlobalState(<AgentConsole collapsed={false} backendReady agents={[
+      { id: "orchestrator", label: "orchestrator", status: "active", events: entries },
+    ]} />);
+    const work = screen.getByRole("region", { name: "background" });
+    expect(work).toHaveAttribute("data-collapsed", "true");
+    expect(within(work).getByTitle("3 recent updates")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "orchestrator" })).not.toBeInTheDocument();
+    fireEvent.click(within(work).getByRole("button", { name: "Expand background" }));
+    expect(within(work).getByText("Recent updates (3)").closest("details")).toHaveAttribute("open");
+    const receipts = within(work).getAllByRole("listitem");
+    expect(receipts).toHaveLength(3);
+    expect(receipts[0]).toHaveTextContent("Saved memory packing-note");
+    expect(receipts[1]).toHaveTextContent("Saved memory booking-copy");
+    expect(receipts[2]).toHaveTextContent("Saved memory itinerary");
+  });
+
+  it("matches orchestration events to explicit runs and preserves ambiguous updates separately", () => {
+    const agentFor = (id, run, label) => ({
+      id, label, status: "running", provenance: { kind: "background", task_id: "same-task", run_id: run },
+      events: [],
+    });
+    renderWithGlobalState(<AgentConsole collapsed={false} backendReady agents={[
+      agentFor("task:a", "first", "First occurrence"),
+      agentFor("task:b", "second", "Second occurrence"),
+      {
+        id: "orchestrator", status: "active", events: [
+          { type: "thought", content: "Owned receipt", run_id: "second" },
+          { type: "thought", content: "Unassigned receipt", task_id: "same-task" },
+        ],
+      },
+    ]} />);
+    const work = screen.getByRole("region", { name: "background" });
+    expect(within(work).getByTitle("2 active runs, 1 recent update")).toBeInTheDocument();
+    fireEvent.click(within(work).getByText("Recent updates (1)"));
+    expect(within(work).getByRole("listitem")).toHaveTextContent("Unassigned receipt");
+    const second = within(work).getByRole("heading", { name: "Second occurrence" }).closest("article");
+    fireEvent.click(within(second).getByRole("button", { name: /expand agent card/i }));
+    expect(within(second).getByRole("listitem")).toHaveTextContent("Owned receipt");
+    expect(within(second).queryByText("Unassigned receipt")).not.toBeInTheDocument();
   });
 
   it("renders chat grouping rail outside tool activity rows", () => {
@@ -824,6 +909,40 @@ describe("AgentConsole", () => {
     expect(screen.getByRole("button", { name: /collapse sync inbox/i })).toHaveTextContent("-");
   });
 
+  it("dismisses one sync notification or clears the full set of recent decisions", async () => {
+    const pending = { id: "pending", source_label: "Pear", status: "pending" };
+    const recent = { id: "recent", source_label: "Desk", status: "approved" };
+    const olderIds = Array.from({ length: 9 }, (_, i) => `older-${i}`);
+    const recentIds = [recent.id, ...olderIds];
+    const onSyncReviewsChanged = vi.fn();
+    const nextSnapshot = { pending: [pending], inbox_recent: [], inbox_recent_ids: [], recent: [recent] };
+
+    renderWithGlobalState(
+      <AgentConsole
+        collapsed={false}
+        backendReady
+        syncReviews={{ pending: [pending], recent: [recent], recentIds }}
+        onSyncReviewsChanged={onSyncReviewsChanged}
+      />,
+    );
+    const inbox = within(await screen.findByRole("region", { name: /sync inbox/i }));
+    expect(inbox.getByTitle("1 pending / 10 recent")).toBeInTheDocument();
+    fireEvent.click(inbox.getByRole("button", { name: /expand sync inbox/i }));
+    expect(inbox.getByRole("button", { name: /approve sync from pear/i })).toBeInTheDocument();
+    expect(inbox.queryByRole("button", { name: /dismiss sync notification from pear/i })).toBeNull();
+
+    axios.post.mockRejectedValueOnce(new Error("Could not reach Float"));
+    fireEvent.click(inbox.getByRole("button", { name: /dismiss sync notification from desk/i }));
+    expect(await inbox.findByText("Could not reach Float")).toBeInTheDocument();
+    expect(axios.post).toHaveBeenCalledWith("/api/sync/reviews/dismiss", { review_ids: [recent.id] });
+    expect(onSyncReviewsChanged).not.toHaveBeenCalled();
+
+    axios.post.mockResolvedValueOnce({ data: { sync_reviews: nextSnapshot } });
+    fireEvent.click(inbox.getByRole("button", { name: /clear recent/i }));
+    await waitFor(() => expect(onSyncReviewsChanged).toHaveBeenCalledWith(nextSnapshot));
+    expect(axios.post).toHaveBeenCalledWith("/api/sync/reviews/dismiss", { review_ids: recentIds });
+  });
+
   it("lets the user hide and restore the sync inbox", async () => {
     const now = Date.now() / 1000;
 
@@ -985,6 +1104,32 @@ describe("AgentConsole", () => {
     expect(screen.getByRole("button", { name: /collapse runtime details/i })).toHaveTextContent("-");
   });
 
+  it.each([
+    [[], "unknown", "Not reported"],
+    [[{ id: "gpt-6.2-sol", max_context_length: 131072 }], "128K", "Model inventory"],
+    [[{ id: "gpt-6.2-sol", max_context_length: 1050000, context_window_source: "openai_model_spec" }], "1.05M", "OpenAI model specification"],
+    [[{ id: "another-model", max_context_length: 65536 }], "unknown", "Not reported"],
+  ])("shows only the selected API model's reported window (%j)", async (catalog, cap, source) => {
+    renderWithGlobalState(
+      <AgentConsole collapsed={false} agents={[]} backendReady />,
+      {
+        stateOverrides: {
+          backendMode: "api",
+          apiModel: "gpt-6.2-sol",
+          apiModelCatalog: catalog,
+          maxContextLength: 2048,
+          conversation: [{ role: "user", text: "word ".repeat(8000) }],
+        },
+      },
+    );
+    const panel = screen.getByRole("heading", { name: /runtime/i }).closest("section");
+    const budget = within(panel).getByTitle(/Budget:/i);
+    expect(budget).toHaveTextContent(`≈10.0k / ${cap}`);
+    fireEvent.click(within(panel).getByRole("button", { name: /expand runtime details/i }));
+    expect(within(panel).getByText(source)).toBeInTheDocument();
+    expect(panel.querySelector(".runtime-meter-bar") !== null).toBe(cap !== "unknown");
+  });
+
   it("labels server runtime contextually and shows conversation budget", async () => {
     renderWithGlobalState(
       <AgentConsole
@@ -1003,6 +1148,7 @@ describe("AgentConsole", () => {
           serverUrl: "http://float-box:8000/v1",
           transformerModel: "server-model",
           maxContextLength: 4096,
+          serverModelDetails: [{ id: "server-model", context_window: 32768 }],
           conversation: [
             { role: "user", text: "Please summarize this branch." },
             {
@@ -1038,7 +1184,68 @@ describe("AgentConsole", () => {
       await within(runtimePanel).findByTitle(/Runtime endpoint: http:\/\/float-box:8000\/v1/i),
     ).toBeInTheDocument();
     expect(await within(runtimePanel).findByText(/context budget/i)).toBeInTheDocument();
+    expect(within(runtimePanel).getByText("Model inventory")).toBeInTheDocument();
+    expect(within(runtimePanel).getByTitle(/Budget:/i)).toHaveTextContent("/ 32K");
     expect(within(runtimePanel).getByText("2")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["success", false], ["failure", false], ["success", true], ["failure", true],
+  ])("ignores a previous server's late %s after switching profiles (same URL: %s)", async (outcome, sameUrl) => {
+    const defaultGet = axios.get.getMockImplementation();
+    let settleOld;
+    axios.get.mockImplementation((url, options) => {
+      if (url === "/api/llm/server/models") {
+        if (options.params.preset_id === "old-profile") {
+          return new Promise((resolve, reject) => {
+            settleOld = () => outcome === "success"
+              ? resolve({ data: { reachable: true, models: ["old-model"], loaded_model: "old-model" } })
+              : reject(new Error("Old endpoint failed"));
+          });
+        }
+        return Promise.resolve({
+          data: { reachable: true, models: ["new-model"], loaded_model: "new-model" },
+        });
+      }
+      return defaultGet(url, options);
+    });
+    const ui = (serverUrl, transformerModel, serverPresetId) => (
+      <MemoryRouter>
+        <GlobalContext.Provider value={{
+          state: { ...baseGlobalState, backendMode: "server", serverUrl, transformerModel, serverPresetId },
+          setState: vi.fn(),
+        }}>
+          <AgentConsole collapsed={false} agents={[]} backendReady />
+        </GlobalContext.Provider>
+      </MemoryRouter>
+    );
+    const view = render(ui("http://old-server/v1", "old-model", "old-profile"));
+    await waitFor(() => expect(settleOld).toBeTypeOf("function"));
+    view.rerender(ui(sameUrl ? "http://old-server/v1" : "http://new-server/v1", "new-model", "new-profile"));
+    const panel = screen.getByRole("heading", { name: /runtime/i }).closest("section");
+    await within(panel).findByTitle("runtime availability: usable");
+    await act(async () => settleOld());
+    expect(within(panel).getByTitle(/Runtime model: new-model/)).toBeInTheDocument();
+    expect(within(panel).getByTitle("runtime availability: usable")).toBeInTheDocument();
+    expect(within(panel).queryByTitle(/Runtime model: old-model/)).not.toBeInTheDocument();
+    await expandRuntimeDetails();
+    expect(within(panel).queryByText(/not reachable right now/i)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { models: ["loaded-model"], loaded_model: "loaded-model", expected: /Requested model requested-model is not reported by this endpoint/ },
+    { models: ["requested-model", "loaded-model"], loaded_model: "loaded-model", expected: /Requested model: requested-model. Server reports loaded model: loaded-model/ },
+    { models: [], loaded_model: "", requested: "", expected: /Endpoint reachable; no chat model is confirmed/ },
+  ])("explains server readiness and selected model state: $loaded_model $requested", async ({ models, loaded_model, requested = "requested-model", expected }) => {
+    const defaultGet = axios.get.getMockImplementation();
+    axios.get.mockImplementation((url, options) => url === "/api/llm/server/models"
+      ? Promise.resolve({ data: { reachable: true, models, loaded_model } })
+      : defaultGet(url, options));
+    renderWithGlobalState(<AgentConsole collapsed={false} agents={[]} backendReady />, {
+      stateOverrides: { backendMode: "server", serverUrl: "http://test-server/v1", transformerModel: requested },
+    });
+    await expandRuntimeDetails();
+    expect(await screen.findByText(expected)).toBeInTheDocument();
   });
 
   it("shows RAG retrieval progress in the runtime card", async () => {
@@ -2254,7 +2461,88 @@ describe("AgentConsole", () => {
     createElementSpy.mockRestore();
   });
 
-  it("shows a continue button for resolved tool batches in the console", async () => {
+  it("does not automatically retry a console continuation with unknown delivery", async () => {
+    renderWithGlobalState(<AgentConsole collapsed={false} agents={[]} backendReady
+      onToggle={() => {}} onSelectMessage={() => {}} onRefreshAgents={() => {}} />, { stateOverrides: {
+      conversation: [{ id: "unknown-delivery", role: "ai", text: "Requested tools.",
+        tools: [{ id: "unknown-result", name: "recall", status: "invoked", result: { ok: true } }],
+        metadata: { status: "pending", tool_response_pending: true, tool_continuation_delivery_failed: true } }],
+    } });
+    await act(async () => {});
+    expect(axios.post.mock.calls.filter(([url]) => url === "/api/chat/continue")).toHaveLength(0);
+  });
+
+  it.each([false, true])("recovers console delivery without resending with conversation switch %s", async (switchConversation) => {
+    let finishRead;
+    const originalGet = axios.get.getMockImplementation();
+    axios.get.mockImplementation((url, ...args) => url === "/api/conversations/sess-123"
+      ? new Promise((resolve) => { finishRead = resolve; }) : originalGet(url, ...args));
+    axios.post.mockImplementation((url) => url === "/api/chat/continue"
+      ? Promise.reject(new Error("Network Error")) : Promise.resolve({ data: {} }));
+    const tool = { id: "console-recovery", name: "recall", args: { query: "notes" }, status: "invoked", result: { ok: true } };
+    const initial = { ...baseGlobalState, conversation: [{ id: "msg-recovery", role: "ai", text: "Requested tools.", tools: [tool],
+      metadata: { status: "pending", tool_response_pending: true } }], history: [] };
+    let current = initial;
+    const setState = vi.fn((update) => { current = typeof update === "function" ? update(current) : update; });
+    renderWithGlobalState(<AgentConsole collapsed={false} agents={[]} backendReady
+      onToggle={() => {}} onSelectMessage={() => {}} onRefreshAgents={() => {}} />,
+    { stateOverrides: initial, setState });
+    await waitFor(() => expect(finishRead).toBeTypeOf("function"));
+    const other = { ...baseGlobalState, sessionId: "other", conversation: [], history: [] };
+    if (switchConversation) current = other;
+    await act(async () => finishRead({ data: { messages: [{ id: "msg-recovery", text: "Recovered console answer", tools: [tool], metadata: {
+      status: "complete", tool_continued: true, tool_continuation_attempt: 1, tool_continue_request_ids: [tool.id],
+    } }] } }));
+    if (switchConversation) expect(current).toEqual(other);
+    else {
+      expect(current.conversation[0].text).toContain("Recovered console answer");
+      expect(current.conversation[0].metadata).toMatchObject({ status: "complete", recovered_from_conversation: true });
+    }
+    expect(axios.post.mock.calls.filter(([url]) => url === "/api/chat/continue")).toHaveLength(1);
+    expect(axios.post.mock.calls.some(([url]) => url === "/api/tools/invoke" || url === "/api/tools/decision")).toBe(false);
+  });
+
+  it.each(["already final", "late subset response"])("preserves an eleven-tool final answer in the console: %s", async (scenario) => {
+    let finish;
+    axios.post.mockImplementation((url) => url === "/api/chat/continue"
+      ? new Promise((resolve) => { finish = resolve; }) : Promise.resolve({ data: {} }));
+    const tools = Array.from({ length: 11 }, (_, index) => ({
+      id: `console-race-${index}`, name: "recall", args: { query: `note ${index}` },
+      status: "invoked", result: { ok: true, data: `result ${index}` },
+    }));
+    const canonical = { ...baseGlobalState, conversation: [{
+      id: "msg-race", role: "ai", text: "Final eleven-tool answer", tools,
+      metadata: { status: "complete", tool_continuation_attempt: 12,
+        tool_continuation_final_answer: true, tool_continue_request_ids: tools.map((tool) => tool.id),
+        tool_response_pending: true, tool_result_continuation_pending: true },
+    }], history: [{ role: "ai", text: "Final eleven-tool answer" }] };
+    const initial = scenario === "already final" ? canonical : { ...canonical, conversation: [{
+      ...canonical.conversation[0], text: "Requested tools.", tools: tools.slice(0, 9),
+      metadata: { status: "pending", tool_continuation_attempt: 10, tool_response_pending: true },
+    }], history: [] };
+    let current = initial;
+    const setState = vi.fn((update) => { current = typeof update === "function" ? update(current) : update; });
+    renderWithGlobalState(<AgentConsole collapsed={false} agents={[]} backendReady
+      onToggle={() => {}} onSelectMessage={() => {}} onRefreshAgents={() => {}} />,
+    { stateOverrides: initial, setState });
+    if (scenario === "late subset response") {
+      await waitFor(() => expect(finish).toBeTypeOf("function"));
+      expect(axios.post.mock.calls.find(([url]) => url === "/api/chat/continue")[1].tools).toHaveLength(9);
+      current = canonical;
+      await act(async () => finish({ data: { message: "Obsolete subset warning", metadata: {
+        status: "partial", tool_continuation_attempt: 11,
+        continuation_stop_reason: "tool_continuation_round_limit",
+        tool_continue_request_ids: tools.slice(0, 9).map((tool) => tool.id),
+      } } }));
+    } else {
+      await act(async () => {});
+      expect(axios.post.mock.calls.filter(([url]) => url === "/api/chat/continue")).toHaveLength(0);
+    }
+    expect(current.conversation).toEqual(canonical.conversation);
+    expect(current.history).toEqual(canonical.history);
+  });
+
+  it.each([false, true])("continues a resolved console batch with explicit partial retry %s", async (partialRetry) => {
     const now = Date.now() / 1000;
     const resolvedTool = {
       type: "tool",
@@ -2281,12 +2569,33 @@ describe("AgentConsole", () => {
     axios.post.mockImplementation((url) => {
       if (url === "/api/chat/continue") {
         return Promise.resolve({
-          data: { message: "continued", metadata: {} },
+          data: { message: "continued", metadata: { status: "complete" } },
         });
       }
       return Promise.resolve({ data: {} });
     });
 
+    const failure = "I couldn't finish the continuation from tool results.";
+    const earlierStep = "Found the saved field notes.";
+    const currentState = {
+      ...baseGlobalState,
+      conversation: [{
+        id: "msg-1", role: "ai", text: partialRetry ? failure : "Requested tool.",
+        tools: [resolvedTool],
+        metadata: partialRetry ? {
+          status: "partial", tool_continued: true, tool_continuation_attempt: 8,
+          tool_continue_signature: "saved-partial-signature",
+          continuation_stop_reason: "empty_after_tool_results", empty_tool_continuation: true,
+          unresolved_tool_loop: true, tool_result_continuation_pending: true,
+          tool_response_pending: true,
+          tool_continuation_phases: [{ text: earlierStep }, { text: failure }],
+        } : {},
+      }],
+    };
+    let nextState = currentState;
+    const setState = vi.fn((update) => {
+      nextState = typeof update === "function" ? update(nextState) : update;
+    });
     renderWithGlobalState(
       <AgentConsole
         collapsed={false}
@@ -2298,30 +2607,12 @@ describe("AgentConsole", () => {
         backendReady
         onRefreshAgents={() => {}}
       />,
-      {
-        stateOverrides: {
-          conversation: [
-            {
-              id: "msg-1",
-              role: "ai",
-              text: "Requested tool.",
-              tools: [
-                {
-                  id: "proposal-1",
-                  name: "calendar.lookup",
-                  args: { query: "today" },
-                  status: "invoked",
-                  result: { status: "invoked", ok: true, message: null, data: { ok: true } },
-                },
-              ],
-            },
-          ],
-        },
-      },
+      { stateOverrides: currentState, setState },
     );
 
     fireEvent.click(screen.getByRole("button", { name: /expand agent card/i }));
     fireEvent.click(await screen.findByRole("button", { name: /expand activity details/i }));
+    expect(axios.post.mock.calls.filter(([url]) => url === "/api/chat/continue")).toHaveLength(0);
     fireEvent.click(await screen.findByText("Continue", { selector: "button" }));
 
     await waitFor(() => {
@@ -2333,6 +2624,19 @@ describe("AgentConsole", () => {
         }),
       );
     });
+    const request = axios.post.mock.calls.find(([url]) => url === "/api/chat/continue")[1];
+    if (partialRetry) {
+      expect(request).toMatchObject({ retry_failed_continuation_attempt: 8, tools: [{ id: "proposal-1" }] });
+      expect(nextState.conversation[0].metadata).toMatchObject({
+        status: "complete", empty_tool_continuation: false, unresolved_tool_loop: false,
+        tool_result_continuation_pending: false,
+      });
+      expect(nextState.conversation[0].metadata.tool_continuation_phases.map((phase) => phase.text))
+        .toEqual([earlierStep, "continued"]);
+    } else {
+      expect(request).not.toHaveProperty("retry_failed_continuation_attempt");
+    }
+    expect(axios.post.mock.calls.some(([url]) => url === "/api/tools/invoke" || url === "/api/tools/decision")).toBe(false);
   });
 
   it("expands a collapsed tool row when the row body is clicked", async () => {
@@ -2393,11 +2697,11 @@ describe("AgentConsole", () => {
     expect(within(toolRow).getByText(/calendar\.lookup/i)).toBeInTheDocument();
   });
 
-  it("expands a focused tool row when opened from a notification", async () => {
+  it.each(["agent-focus-open", "orchestrator"])("expands a focused tool row owned by %s when opened from a notification", async (agentId) => {
     const now = Date.now() / 1000;
     const agents = [
       {
-        id: "agent-focus-open",
+        id: agentId,
         label: "calendar-sync",
         status: "pending",
         updatedAt: now,
@@ -2438,6 +2742,9 @@ describe("AgentConsole", () => {
       '.agent-activity.agent-activity-tool[data-tool-id="proposal-focus-open"]',
     );
     expect(toolRow).not.toBeNull();
+    if (agentId === "orchestrator") {
+      expect(screen.getByRole("region", { name: "background" })).toContainElement(toolRow);
+    }
     expect(toolRow.querySelector(".agent-activity-body")).not.toBeNull();
     expect(within(toolRow).getByText(/calendar\.lookup/i)).toBeInTheDocument();
   });
@@ -2894,6 +3201,108 @@ describe("AgentConsole", () => {
         expect.objectContaining({ provider: "lmstudio" }),
       );
     });
+  });
+
+  it("keeps conflicting provider controls disabled until an action finishes", async () => {
+    let finishAction;
+    axios.post.mockImplementation(() => new Promise((resolve) => {
+      finishAction = () => resolve({ data: { status: "success" } });
+    }));
+    renderWithGlobalState(<AgentConsole collapsed={false} agents={[]} backendReady />, {
+      stateOverrides: { backendMode: "local", localModel: "lmstudio", transformerModel: "lmstudio" },
+    });
+    await expandRuntimeDetails();
+    const start = await screen.findByRole("button", { name: /^start$/ });
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+    expect(await screen.findByRole("button", { name: "starting..." })).toBeDisabled();
+    for (const name of ["stop", "load", "unload"]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
+    expect(screen.getByTitle("Provider model")).toBeDisabled();
+    expect(screen.getByRole("button", { name: /refresh provider runtime status/i })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "stop" }));
+    expect(axios.post).toHaveBeenCalledTimes(1);
+    await act(async () => finishAction());
+    await waitFor(() => expect(screen.getByRole("button", { name: "start" })).toBeEnabled());
+  });
+
+  it.each(["success", "failure"])("ignores a previous provider action's late %s after switching", async (outcome) => {
+    const defaultGet = axios.get.getMockImplementation();
+    axios.get.mockImplementation((url, options) => {
+      if (url === "/api/llm/provider/models") {
+        const provider = options.params.provider;
+        return Promise.resolve({ data: {
+          models: [`${provider}-chat`],
+          runtime: {
+            provider, installed: true, server_running: true, model_loaded: true,
+            loaded_model: `${provider}-chat`, effective_model_id: `${provider}-chat`,
+            capabilities: { start_stop: true, load_unload: true },
+          },
+        } });
+      }
+      return defaultGet(url, options);
+    });
+    let finishOldAction;
+    axios.post.mockImplementation(() => new Promise((resolve, reject) => {
+      finishOldAction = () => outcome === "success"
+        ? resolve({ data: {} })
+        : reject(new Error("Previous provider action failed"));
+    }));
+    const ui = (localModel) => (
+      <MemoryRouter>
+        <GlobalContext.Provider value={{
+          state: { ...baseGlobalState, backendMode: "local", localModel, transformerModel: localModel },
+          setState: vi.fn(),
+        }}>
+          <AgentConsole collapsed={false} agents={[]} backendReady />
+        </GlobalContext.Provider>
+      </MemoryRouter>
+    );
+    const view = render(ui("lmstudio"));
+    await expandRuntimeDetails();
+    await waitFor(() => expect(screen.getByRole("button", { name: "start" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "start" }));
+    view.rerender(ui("ollama"));
+    expect(await screen.findByDisplayValue("ollama-chat")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "start" })).toBeEnabled());
+    const readsBeforeOldAction = axios.get.mock.calls.length;
+    await act(async () => finishOldAction());
+    expect(axios.get).toHaveBeenCalledTimes(readsBeforeOldAction);
+    expect(screen.getByDisplayValue("ollama-chat")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "start" })).toBeEnabled();
+    expect(screen.queryByText(/Provider action failed/)).not.toBeInTheDocument();
+  });
+
+  it("shows provider refresh progress, failure, and recovery", async () => {
+    const defaultGet = axios.get.getMockImplementation();
+    let rejectRefresh;
+    let snapshotCalls = 0;
+    axios.get.mockImplementation((url, options) => {
+      if (url === "/api/llm/provider/models" && ++snapshotCalls === 2) {
+        return new Promise((_resolve, reject) => { rejectRefresh = reject; });
+      }
+      return defaultGet(url, options);
+    });
+    renderWithGlobalState(<AgentConsole collapsed={false} agents={[]} backendReady />, {
+      stateOverrides: { backendMode: "local", localModel: "lmstudio", transformerModel: "lmstudio" },
+    });
+    await expandRuntimeDetails();
+    const refresh = screen.getByRole("button", { name: /refresh provider runtime status/i });
+    await waitFor(() => expect(refresh).toBeEnabled());
+    fireEvent.click(refresh);
+    expect(refresh).toBeDisabled();
+    expect(refresh).toHaveTextContent("checking...");
+    expect(screen.getByRole("button", { name: "start" })).toBeDisabled();
+    fireEvent.click(refresh);
+    expect(snapshotCalls).toBe(2);
+    await act(async () => rejectRefresh(new Error("Provider timeout")));
+    expect(await screen.findByText("Unable to refresh provider status. Try refresh again.")).toBeInTheDocument();
+    expect(refresh).toBeEnabled();
+    fireEvent.click(refresh);
+    await waitFor(() => expect(refresh).toBeEnabled());
+    expect(screen.queryByText("Unable to refresh provider status. Try refresh again.")).not.toBeInTheDocument();
+    expect(snapshotCalls).toBe(3);
   });
 
   it("renders remote external endpoints with inventory visible but without local process controls", async () => {
@@ -3739,7 +4148,7 @@ describe("AgentConsole", () => {
     ).not.toBeInTheDocument();
     const backgroundRegion = screen.getByRole("region", { name: /background/i });
     expect(
-      within(backgroundRegion).getByTitle(/0 active runs, 0 reflections, 0 worker jobs/i),
+      within(backgroundRegion).getByTitle("No active work"),
     ).toBeInTheDocument();
   });
 

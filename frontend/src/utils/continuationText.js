@@ -1,3 +1,5 @@
+import { isSuccessfulToolContinuation } from "./toolContinuations";
+
 export const CONTINUATION_PLACEHOLDER_PATTERNS = [
   /^Requested\s+tools?\b/i,
   /^Tool results:/i,
@@ -93,14 +95,21 @@ export const appendToolContinuationPhase = (
   continuation = "",
   options = {},
 ) => {
-  const source = metadata && typeof metadata === "object" ? metadata : {};
+  const source = metadata && typeof metadata === "object" ? { ...metadata } : {};
   const incoming =
     typeof continuation === "string"
       ? continuation.trim()
       : String(continuation || "").trim();
   if (!incoming) return { ...source };
 
-  const phases = normalizeToolContinuationPhases(source);
+  let phases = normalizeToolContinuationPhases(source);
+  if (isSuccessfulToolContinuation(source) && !isContinuationPlaceholderText(incoming)) {
+    // Keep useful earlier steps, but a recovered reply replaces synthesized failures.
+    phases = phases.filter((phase) => !isContinuationPlaceholderText(phase.text));
+    if (isContinuationPlaceholderText(source.tool_continuation_text)) {
+      delete source.tool_continuation_text;
+    }
+  }
   const normalizedIncoming = normalizeContinuationValue(incoming);
   if (
     normalizedIncoming &&

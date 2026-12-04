@@ -678,6 +678,11 @@ def build_llm_summary_request(
             "Be concrete. Preserve tool outcomes, file paths, IDs, decisions, "
             "corrections, and user preferences. If something is uncertain, say so."
         ),
+        (
+            "Attribute suggestions and corrections to their speakers. Record a "
+            "choice as settled only when the excerpt shows agreement or a decision "
+            "by the person making it. Leave an unanswered recommendation open."
+        ),
     ]
     if format_notes:
         prompt_lines.append(f"Additional format notes: {format_notes}")

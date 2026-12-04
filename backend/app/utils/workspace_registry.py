@@ -35,6 +35,12 @@ def normalize_workspace_privacy_mode(value: Any) -> str:
     return mode if mode in WORKSPACE_PRIVACY_MODES else "default"
 
 
+def _workspace_match_text(value: Any) -> str:
+    text = str(value or "").strip().replace("\\", "/")
+    # Strip leading path components, preserving literal dots in names like .draft.
+    return re.sub(r"^(?:/|\.\.?(?:/|$))+", "", text).strip()
+
+
 def normalize_workspace_private_patterns(value: Any) -> List[str]:
     if isinstance(value, str):
         raw_items = value.splitlines()
@@ -45,8 +51,7 @@ def normalize_workspace_private_patterns(value: Any) -> List[str]:
     patterns: List[str] = []
     seen: set[str] = set()
     for raw_item in raw_items:
-        text = str(raw_item or "").strip().replace("\\", "/")
-        text = text.lstrip("./").strip()
+        text = _workspace_match_text(raw_item)
         if not text or text.startswith("#"):
             continue
         lowered = text.lower()
@@ -322,11 +327,14 @@ def workspace_match_candidates_for_profile(
     candidates: List[str] = []
     seen: set[str] = set()
     for raw_value in values or []:
-        text = str(raw_value or "").strip().replace("\\", "/")
-        text = text.lstrip("./").strip().strip("/")
+        text = _workspace_match_text(raw_value).rstrip("/")
         if not text:
             continue
         variants = [text]
+        # Older syncs could save a root dotfile's rule without its leading dot.
+        legacy = text.lstrip("./")
+        if legacy and legacy != text:
+            variants.append(legacy)
         if namespace and text.startswith(f"{namespace}/"):
             relative = text[len(namespace) + 1 :].strip("/")
             if relative:

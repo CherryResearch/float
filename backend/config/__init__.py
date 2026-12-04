@@ -107,7 +107,11 @@ class ModelCatalog(BaseModel):
             if common not in candidates:
                 candidates.append(common)
         # Finally, as a last resort, accept any available backend key
-        candidates.extend([k for k in backends.keys() if k not in candidates])
+        candidates.extend(
+            key
+            for key in backends
+            if key not in candidates and not key.endswith("_model")
+        )
 
         # If health-checking is requested, try healthy endpoints in order.
         if check_health:
@@ -123,7 +127,9 @@ class ModelCatalog(BaseModel):
                     # considered usable without remote health checks.
                     return key, endpoint
 
-        # Fallback: pick the first available per policy without health checks
+            raise KeyError(f"No reachable endpoint for capability '{capability}'")
+
+        # Without an explicit probe, report configuration only.
         for key in candidates:
             endpoint = backends.get(key)
             if endpoint:

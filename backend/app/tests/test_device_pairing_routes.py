@@ -1134,6 +1134,69 @@ def test_sync_ingest_queues_review_until_approved(client):
     assert final_overview["sync_reviews"]["recent"][0]["status"] == "approved"
 
 
+def test_dismiss_sync_review_notifications_preserves_decisions_and_pending(client):
+    from app.utils import sync_review_store
+
+    decision = sync_review_store.create_review({"status": "rejected", "note": "skip"})
+    legacy = sync_review_store.create_review({"status": " Approved "})
+    pending = sync_review_store.create_review({})
+    review_ids = [
+        decision["id"],
+        legacy["id"],
+        pending["id"],
+        "unknown",
+        decision["id"],
+    ]
+    url = "/api/sync/reviews/dismiss"
+    response = client.post(url, json={"review_ids": review_ids})
+    assert response.status_code == 200
+    assert response.json()["dismissed_count"] == 2
+    retry = client.post(url, json={"review_ids": review_ids})
+    assert retry.json()["dismissed_count"] == 0
+
+    snapshot = client.get("/sync/overview").json()["sync_reviews"]
+    assert snapshot["inbox_recent"] == snapshot["inbox_recent_ids"] == []
+    assert [review["id"] for review in snapshot["pending"]] == [pending["id"]]
+    history = {review["id"]: review for review in snapshot["recent"]}
+    assert set(history) == {decision["id"], legacy["id"]}
+    assert history[decision["id"]]["status"] == "rejected"
+    assert history[decision["id"]]["note"] == "skip"
+    assert history[decision["id"]]["updated_at"] == decision["updated_at"]
+
+
+def test_clear_sync_review_inbox_keeps_new_arrivals(client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app import routes
+    from app.utils import sync_review_store
+
+    monkeypatch.setattr(routes, "celery_status", AsyncMock(return_value={}))
+    monkeypatch.setattr(routes, "celery_tasks", AsyncMock(return_value={"tasks": []}))
+    decisions = [
+        sync_review_store.create_review({"status": "approved"}) for _ in range(10)
+    ]
+    snapshot = client.get("/sync/overview").json()["sync_reviews"]
+    assert len(snapshot["inbox_recent"]) == 8
+    assert set(snapshot["inbox_recent_ids"]) == {review["id"] for review in decisions}
+    console = client.get("/api/agents/console").json()["sync_reviews"]
+    assert console["inbox_recent"] == snapshot["inbox_recent"][:6]
+    assert console["inbox_recent_ids"] == snapshot["inbox_recent_ids"]
+
+    arriving = sync_review_store.create_review({"status": "rejected"})
+    response = client.post(
+        "/api/sync/reviews/dismiss", json={"review_ids": console["inbox_recent_ids"]}
+    )
+    assert response.status_code == 200
+    assert response.json()["dismissed_count"] == 10
+    refreshed = client.get("/sync/overview").json()["sync_reviews"]
+    console = client.get("/api/agents/console").json()["sync_reviews"]
+    assert response.json()["sync_reviews"] == console
+    assert console["inbox_recent_ids"] == [arriving["id"]]
+    assert refreshed["inbox_recent_ids"] == [arriving["id"]]
+    assert [review["id"] for review in refreshed["inbox_recent"]] == [arriving["id"]]
+    assert len(refreshed["recent"]) == 8
+
+
 def test_prune_legacy_devices_removes_browser_records_only(client):
     client.post(
         "/devices/register",
@@ -1256,7 +1319,7 @@ def test_sync_peer_status_uses_canonical_saved_identity_for_address_update(
     old_pair = {
         "id": "peer-1",
         "label": "Pear",
-        "remote_url": "http://pear.local:59185",
+        "remote_url": "http://192.168.50.45:59185",
         "scopes": ["sync"],
         "remote_device_id": "remote-device-1",
         "public_key": "pk-local",
@@ -1306,7 +1369,7 @@ def test_sync_peer_status_uses_canonical_saved_identity_for_address_update(
                 },
                 "device_access": {
                     "visibility": {"lan_enabled": True},
-                    "advertised_urls": {"lan": "http://pear.local:61234"},
+                    "advertised_urls": {"lan": "http://192.168.50.45:61234"},
                 },
                 "workspaces": {
                     "active_workspace_id": "root",
@@ -1342,7 +1405,7 @@ def test_sync_peer_status_uses_canonical_saved_identity_for_address_update(
     res = client.post(
         "/sync/peer/status",
         json={
-            "remote_url": "http://pear.local:61234",
+            "remote_url": "http://192.168.50.45:61234",
             "paired_device": {
                 **old_pair,
                 "label": "Forged browser label",
@@ -1361,17 +1424,17 @@ def test_sync_peer_status_uses_canonical_saved_identity_for_address_update(
         payload["deployment_status"]["data"]["deployment_id"] == "deployment-pear-1234"
     )
     assert payload["software_comparison"]["state"] == "exact"
-    assert payload["paired_device"]["remote_url"] == "http://pear.local:61234"
+    assert payload["paired_device"]["remote_url"] == "http://192.168.50.45:61234"
     assert payload["paired_device"]["label"] == "Pear"
     assert payload["paired_device"]["remote_public_key"] == "pk-pear"
     assert payload["paired_device"]["remote_deployment_id"] == ("deployment-pear-1234")
     assert payload["paired_device"]["remote_software"]["build_code"] == "b12"
 
     overview = client.get("/sync/overview").json()
-    assert overview["sync_defaults"]["remote_url"] == "http://pear.local:61234"
+    assert overview["sync_defaults"]["remote_url"] == "http://192.168.50.45:61234"
     assert (
         overview["sync_defaults"]["saved_peers"][0]["remote_url"]
-        == "http://pear.local:61234"
+        == "http://192.168.50.45:61234"
     )
     assert overview["sync_defaults"]["saved_peers"][0]["remote_data"] == {
         "deployment_id": "deployment-pear-1234",
@@ -1502,7 +1565,7 @@ def test_sync_peer_status_anchors_legacy_pair_when_remote_knows_local_device(
     old_pair = {
         "id": "peer-1",
         "label": "Pear",
-        "remote_url": "http://pear.local:59185",
+        "remote_url": "http://192.168.50.45:59185",
         "scopes": ["sync"],
         "remote_device_id": "remote-device-1",
         "public_key": "pk-local",
@@ -1553,7 +1616,7 @@ def test_sync_peer_status_anchors_legacy_pair_when_remote_knows_local_device(
     res = client.post(
         "/sync/peer/status",
         json={
-            "remote_url": "http://pear.local:61234",
+            "remote_url": "http://192.168.50.45:61234",
             "paired_device": old_pair,
             "update_saved_peer": True,
         },
@@ -1564,12 +1627,12 @@ def test_sync_peer_status_anchors_legacy_pair_when_remote_knows_local_device(
     assert payload["identity_verified"] is True
     assert payload["identity_state"] == "verified"
     assert payload["identity_anchor_source"] == "remote_registered_device"
-    assert payload["paired_device"]["remote_url"] == "http://pear.local:61234"
+    assert payload["paired_device"]["remote_url"] == "http://192.168.50.45:61234"
     assert payload["paired_device"]["remote_public_key"] == "pk-pear"
 
     overview = client.get("/sync/overview").json()
     peer = overview["sync_defaults"]["saved_peers"][0]
-    assert peer["remote_url"] == "http://pear.local:61234"
+    assert peer["remote_url"] == "http://192.168.50.45:61234"
     assert peer["remote_public_key"] == "pk-pear"
 
 
@@ -1579,7 +1642,7 @@ def test_sync_peer_status_rejects_legacy_pair_when_remote_does_not_know_local_de
     old_pair = {
         "id": "peer-1",
         "label": "Pear",
-        "remote_url": "http://pear.local:59185",
+        "remote_url": "http://192.168.50.45:59185",
         "scopes": ["sync"],
         "remote_device_id": "remote-device-1",
         "public_key": "pk-local",
@@ -1624,7 +1687,7 @@ def test_sync_peer_status_rejects_legacy_pair_when_remote_does_not_know_local_de
     res = client.post(
         "/sync/peer/status",
         json={
-            "remote_url": "http://pear.local:61234",
+            "remote_url": "http://192.168.50.45:61234",
             "paired_device": old_pair,
             "update_saved_peer": True,
         },
@@ -1640,7 +1703,7 @@ def test_sync_peer_status_allows_custom_label_for_verified_legacy_pair(
     old_pair = {
         "id": "peer-1",
         "label": "Pear_dev",
-        "remote_url": "http://pear.local:59185",
+        "remote_url": "http://192.168.50.45:59185",
         "scopes": ["sync"],
         "remote_device_id": "remote-device-1",
         "public_key": "pk-local",
@@ -1685,7 +1748,7 @@ def test_sync_peer_status_allows_custom_label_for_verified_legacy_pair(
     res = client.post(
         "/sync/peer/status",
         json={
-            "remote_url": "http://pear.local:61234",
+            "remote_url": "http://192.168.50.45:61234",
             "paired_device": old_pair,
             "update_saved_peer": True,
         },
@@ -1694,14 +1757,14 @@ def test_sync_peer_status_allows_custom_label_for_verified_legacy_pair(
     assert res.status_code == 200
     assert res.json()["identity_verified"] is True
     assert res.json()["paired_device"]["label"] == "Pear_dev"
-    assert res.json()["paired_device"]["remote_url"] == "http://pear.local:61234"
+    assert res.json()["paired_device"]["remote_url"] == "http://192.168.50.45:61234"
 
 
 def test_sync_peer_status_rejects_moved_url_when_identity_changes(client, monkeypatch):
     old_pair = {
         "id": "peer-1",
         "label": "Pear",
-        "remote_url": "http://pear.local:59185",
+        "remote_url": "http://192.168.50.45:59185",
         "scopes": ["sync"],
         "remote_device_id": "remote-device-1",
         "public_key": "pk-local",
@@ -1738,7 +1801,7 @@ def test_sync_peer_status_rejects_moved_url_when_identity_changes(client, monkey
     res = client.post(
         "/sync/peer/status",
         json={
-            "remote_url": "http://pear.local:61234",
+            "remote_url": "http://192.168.50.45:61234",
             "paired_device": old_pair,
             "update_saved_peer": True,
         },
@@ -1749,7 +1812,7 @@ def test_sync_peer_status_rejects_moved_url_when_identity_changes(client, monkey
     overview = client.get("/sync/overview").json()
     assert (
         overview["sync_defaults"]["saved_peers"][0]["remote_url"]
-        == "http://pear.local:59185"
+        == "http://192.168.50.45:59185"
     )
 
 
@@ -2550,7 +2613,7 @@ def test_sync_plan_rejects_saved_peer_identity_mismatch(client, monkeypatch):
     paired = {
         "id": "peer-1",
         "label": "Pear",
-        "remote_url": "http://pear.local:59185",
+        "remote_url": "http://192.168.50.45:59185",
         "scopes": ["sync"],
         "remote_device_id": "remote-device-1",
         "public_key": "pk-local",
@@ -2584,7 +2647,7 @@ def test_sync_plan_rejects_saved_peer_identity_mismatch(client, monkeypatch):
     res = client.post(
         "/sync/plan",
         json={
-            "remote_url": "http://pear.local:61234",
+            "remote_url": "http://192.168.50.45:61234",
             "sections": ["conversations"],
             "paired_device": paired,
             "local_workspace_ids": ["root"],

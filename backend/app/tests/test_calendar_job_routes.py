@@ -713,6 +713,22 @@ def test_occurrence_route_reports_dense_series_truncation(calendar_job_client):
     ]
 
 
+def test_calendar_occurrences_skips_bad_legacy_start(calendar_job_client):
+    client, store = calendar_job_client
+    store.save_event("invalid", {"start": "unavailable"})
+    store.save_event("valid", {"start": {"dateTime": "2030-01-01T00:00:00Z"}})
+
+    response = client.get(
+        "/api/calendar/occurrences",
+        params={"range_start": 1893456000, "range_end": 1893459600},
+    )
+
+    assert response.status_code == 200
+    assert [item["source_event_id"] for item in response.json()["occurrences"]] == [
+        "valid"
+    ]
+
+
 def test_calendar_reimport_preserves_local_job_state(calendar_job_client):
     client, calendar_store = calendar_job_client
     event_id = "urn:uuid:imported-job"

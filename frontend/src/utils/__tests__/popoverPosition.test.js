@@ -40,6 +40,16 @@ describe("resolveAnchoredPopoverPosition", () => {
     ).toMatchObject({ left: 12, maxWidth: 374, maxHeight: 684 });
   });
 
+  it("keeps the full-width tablet settings panel on screen from its corner trigger", () => {
+    const position = resolveAnchoredPopoverPosition({
+      anchorRect: { top: 810, bottom: 838, right: 718 },
+      popoverRect: { width: 744, height: 300 },
+      viewport: { width: 768, height: 1024 },
+    });
+
+    expect(position).toMatchObject({ left: 12, maxWidth: 744 });
+  });
+
   it("aligns a left-side attachment menu with the start of its trigger", () => {
     expect(
       resolveAnchoredPopoverPosition({

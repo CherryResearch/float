@@ -235,6 +235,27 @@ docker run -p 8000:8000 --env-file .env float-backend
 
 The Compose frontend is behind the `ui` profile, and its static nginx image does not provide Float's API proxy. Its `VITE_BACKEND_URL` setting also does not match the frontend's `VITE_API_BASE_URL` build-time configuration. Enabling the profile alone does not establish a working frontend/backend connection. Keep full-stack container work separate from the launcher setup above.
 
+### Compose API and worker storage
+
+For a fresh Compose project, `docker compose up -d backend worker` starts both services and Redis. Both processes use the same project volumes at `/app/data` (including the SQLite stores) and `/app/blobs` (attachment contents). Keep the Compose project name stable across upgrades. If you override `FLOAT_DATA_DIR` or an individual store path, mount its actual container path into both services.
+
+Both processes default to the Redis service for their Celery queue. `CELERY_BROKER_URL` overrides `REDIS_URL`, and the result backend defaults to that broker unless `CELERY_RESULT_BACKEND` is supplied. A custom extension that uses Postgres can start the original database service and reuse its existing `db-data` volume with `docker compose --profile postgres up -d db`. Supply that extension's connection URL in its environment.
+
+### Before upgrading an existing Compose project
+
+The earlier API and worker could each hold a **different copy** of SQLite data and blobs in their container's writable layer. Recreating either container discards that copy. The new named volumes start empty. A Postgres volume backup does not contain Float's SQLite records.
+
+1. Stop incoming writes and run `docker compose stop backend worker` in the original project. Keep both stopped containers. Record their IDs with `docker compose ps -a -q backend` and `docker compose ps -a -q worker`.
+2. Make separate private backup directories for each container. Use `docker cp <container-id>:/app/data/. <backup-data-directory>` and `docker cp <container-id>:/app/blobs/. <backup-blobs-directory>` for each copy that exists. Copy whole directories, including SQLite journal and WAL files. Check any configured alternate paths and keep separate copies of container-local `/app/user_settings.json` and `/app/.env` when present. These two root-level files need their own persistent mounts if you rely on changes made inside containers.
+3. Compare the two backups before selecting the data to restore. If both have unique records, keep both originals and reconcile them offline. Prepare one reviewed directory with `data/` and `blobs/` children. From the updated Compose file and the original project name, run a one-off copy with this directory mounted read-only. Substitute its absolute path below. Both destination volumes must be empty.
+
+   ```bash
+   docker compose run --rm --no-deps --volume "/absolute/reviewed-backup:/restore:ro" --entrypoint sh backend -ec 'test -d /restore/data && test -d /restore/blobs && test -z "$(ls -A /app/data)" && test -z "$(ls -A /app/blobs)" && cp -a /restore/data/. /app/data/ && cp -a /restore/blobs/. /app/blobs/'
+   ```
+
+   Verify the restored SQLite files pass `PRAGMA integrity_check` and contain known records. Keep existing Redis, log and Postgres volumes.
+4. Only after verifying the restore, recreate the API and worker and check that a known record and attachment can be read. Retain the backups until a worker job and a subsequent container recreation have both been verified.
+
 ---
 
 ## Vector Stores (RAG)

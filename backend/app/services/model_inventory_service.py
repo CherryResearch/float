@@ -48,6 +48,17 @@ _OPENAI_MODEL_SIZE_RANK = {
 }
 _OPENAI_ROLLING_CHAT_ALIASES = {"chat-latest": "GPT latest"}
 
+# Exact OpenAI API model IDs verified against the model pages on 2026-11-28.
+# https://developers.openai.com/api/docs/models
+_OPENAI_DOCUMENTED_CONTEXT_WINDOWS = {
+    "gpt-6.2-sol": 1_050_000,
+    "gpt-6.2-astra": 1_050_000,
+    "gpt-6.1-terra": 1_050_000,
+    "gpt-6-luna": 1_050_000,
+    "gpt-5.5": 1_050_000,
+    "gpt-5.5-2026-04-23": 1_050_000,
+}
+
 SERVER_MODEL_PROBE_TIMEOUT_SECONDS = 0.8
 SERVER_MODEL_PROBE_REFRESH_TIMEOUT_SECONDS = 1.5
 SERVER_MODEL_PROBE_DEADLINE_SECONDS = 2.0
@@ -77,7 +88,9 @@ def _openai_models_cache_key(base_url: str, api_key: str) -> str:
     return digest.hexdigest()
 
 
-def get_cached_openai_models(base_url: str, api_key: str) -> Optional[List[str]]:
+def get_cached_openai_models(
+    base_url: str, api_key: str
+) -> Optional[List[Dict[str, Any]]]:
     cache_key = _openai_models_cache_key(base_url, api_key)
     now = time.monotonic()
     with openai_models_cache_lock:
@@ -93,14 +106,16 @@ def get_cached_openai_models(base_url: str, api_key: str) -> Optional[List[str]]
         if not entry:
             return None
         models = entry.get("models", [])
-        return list(models) if isinstance(models, list) else None
+        return [dict(model) for model in models]
 
 
-def store_cached_openai_models(base_url: str, api_key: str, models: List[str]) -> None:
+def store_cached_openai_models(
+    base_url: str, api_key: str, models: List[Dict[str, Any]]
+) -> None:
     cache_key = _openai_models_cache_key(base_url, api_key)
     with openai_models_cache_lock:
         openai_models_cache[cache_key] = {
-            "models": list(models),
+            "models": [dict(model) for model in models],
             "fetched_at": time.monotonic(),
         }
 
@@ -365,6 +380,21 @@ def extract_model_inventory(payload: Any) -> Dict[str, Any]:
     }
 
 
+def openai_model_details(payload: Any, base_url: str) -> List[Dict[str, Any]]:
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return []
+    entries = [row for row in rows if isinstance(row, dict) and row.get("id")]
+    details = extract_model_inventory(entries)["model_details"]
+    if base_url.rstrip("/") == "https://api.openai.com/v1":
+        for entry in details:
+            published = _OPENAI_DOCUMENTED_CONTEXT_WINDOWS.get(entry["id"])
+            if published and "max_context_length" not in entry:
+                entry["max_context_length"] = published
+                entry["context_window_source"] = "openai_model_spec"
+    return details
+
+
 def probe_server_model_inventory(
     target_url: str,
     *,
@@ -421,7 +451,11 @@ def probe_server_model_inventory(
             continue
         inventory = extract_model_inventory(payload)
         models = inventory.get("models", [])
-        if models:
+        empty_inventory = payload == [] or (
+            isinstance(payload, dict)
+            and (payload.get("data") == [] or payload.get("models") == [])
+        )
+        if models or empty_inventory:
             return {
                 "status": "success",
                 "models": models,
@@ -447,6 +481,7 @@ __all__ = [
     "filter_openai_model_ids",
     "get_cached_openai_models",
     "openai_model_alias_metadata",
+    "openai_model_details",
     "openai_models_cache",
     "probe_server_model_inventory",
     "responses_api_base",

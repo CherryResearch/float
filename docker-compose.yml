@@ -1,5 +1,10 @@
 name: float
 
+x-queue-environment: &queue-environment
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+  CELERY_BROKER_URL: ${CELERY_BROKER_URL:-${REDIS_URL:-redis://redis:6379/0}}
+  CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-${CELERY_BROKER_URL:-${REDIS_URL:-redis://redis:6379/0}}}
+
 services:
   backend:
     image: float/backend:latest
@@ -12,14 +17,10 @@ services:
         PYTHON_RUNTIME_BASE: ${PYTHON_RUNTIME_BASE:-mcr.microsoft.com/devcontainers/python:3.12}
     env_file:
       - .env
-    environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql://user:pass@db:5432/floatdb}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+    environment: *queue-environment
     ports:
       - "8000:8000"
     depends_on:
-      db:
-        condition: service_healthy
       redis:
         condition: service_healthy
     healthcheck:
@@ -30,6 +31,8 @@ services:
       start_period: 40s
     volumes:
       - ./backend:/app/backend
+      - float-data:/app/data
+      - float-blobs:/app/blobs
       - backend-logs:/app/logs
     networks:
       - float-net
@@ -48,17 +51,15 @@ services:
         condition: service_started
       redis:
         condition: service_healthy
-      db:
-        condition: service_healthy
     env_file:
       - .env
-    environment:
-      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
-      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
+    environment: *queue-environment
     command: ["python", "worker.py"]
     working_dir: /app/backend
     volumes:
       - ./backend:/app/backend
+      - float-data:/app/data
+      - float-blobs:/app/blobs
     networks:
       - float-net
 
@@ -114,6 +115,8 @@ services:
 
   db:
     image: ${POSTGRES_IMAGE:-public.ecr.aws/docker/library/postgres:14}
+    profiles:
+      - postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pass}
@@ -135,6 +138,8 @@ networks:
     driver: bridge
 
 volumes:
+  float-data:
+  float-blobs:
   backend-logs:
   db-data:
   redis-data:

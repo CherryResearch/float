@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 
 import {
   ensureRectangularRows,
@@ -11,15 +11,10 @@ import {
 const buildFallbackHeaders = (count) =>
   Array.from({ length: count }, (_, index) => `column ${index + 1}`);
 
-const CsvTableEditor = ({ text = "", onChange, disabled = false }) => {
-  const parsed = useMemo(() => parseCsvDocument(text), [text]);
-  const [useFirstRowAsHeader, setUseFirstRowAsHeader] = useState(() =>
-    shouldUseFirstRowAsHeader(parsed.rows),
-  );
-
-  useEffect(() => {
-    setUseFirstRowAsHeader(shouldUseFirstRowAsHeader(parsed.rows));
-  }, [parsed.rows]);
+const CsvTableEditor = ({ text = "", delimiter, onChange, disabled = false }) => {
+  const parsed = useMemo(() => parseCsvDocument(text, { delimiter }), [text, delimiter]);
+  const [headerOverride, setHeaderOverride] = useState(null);
+  const useFirstRowAsHeader = headerOverride ?? shouldUseFirstRowAsHeader(parsed.rows);
 
   const columnCount = useMemo(
     () => Math.max(parsed.totalColumns, ...parsed.rows.map((row) => row.length), 0),
@@ -79,7 +74,7 @@ const CsvTableEditor = ({ text = "", onChange, disabled = false }) => {
           <input
             type="checkbox"
             checked={useFirstRowAsHeader}
-            onChange={(event) => setUseFirstRowAsHeader(event.target.checked)}
+            onChange={(event) => setHeaderOverride(event.target.checked)}
             disabled={disabled}
           />
           first row is header

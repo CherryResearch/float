@@ -6,10 +6,12 @@ import "../styles/ProgressBar.css";
 import "../styles/ToolActions.css";
 import "../styles/ToolPayload.css";
 import MediaViewer from "./MediaViewer";
+import RecallReviewDialog, { useRecallReview } from "./RecallReviewDialog";
 import BrowserSessionDialog from "./BrowserSessionDialog";
 import RagContextPanel, { normalizeRagMatches } from "./RagContextPanel";
 import axios from "axios";
 import { Room, RoomEvent } from "livekit-client";
+import { createGptLiveCall, mergeLiveCaptions, normalizeSpeakerVolume, resolveVoiceProtocol } from "../utils/liveVoiceSession";
 import {
   debugLog,
   getConversationMessageLimit,
@@ -31,6 +33,7 @@ import ToolPayloadView, {
 } from "./ToolPayloadView";
 import StateInspector from "./StateInspector";
 import AttachFileIcon from "@mui/icons-material/AttachFile";
+import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineRounded";
 import CloseIcon from "@mui/icons-material/Close";
 import SendIcon from "@mui/icons-material/Send";
 import StopIcon from "@mui/icons-material/Stop";
@@ -50,10 +53,17 @@ import {
   announceToolContinuationAttemptReset,
   buildToolContinuationLockKey,
   buildToolContinuationSignature,
+  failedToolContinuationAttempt,
   hasMatchingToolContinuationSignature,
+  isFinalToolContinuation,
+  markToolContinuationDeliveryFailed,
   releaseToolContinuationLock,
+  shouldApplyToolContinuationResponse,
   stableValue,
+  toolContinuationFailureNotice,
+  toolContinuationResponseMetadata,
 } from "../utils/toolContinuations";
+import { postToolContinuation } from "../utils/chatResponseRecovery";
 import {
   TOOL_REVIEW_ACTION_EVENT,
   normalizeToolReviewAction,
@@ -72,6 +82,8 @@ import {
 } from "../utils/conversationHistory";
 import {
   formatApiModelLabel,
+  isLocalRuntimeEntry,
+  resolveConfiguredLocalModel,
   resolveRequestModelForMode,
 } from "../utils/modelUtils";
 import { getMessageVisionNotice } from "../utils/visionDelivery";
@@ -111,6 +123,7 @@ import {
   OUTPUT_TOKEN_PRESETS,
   outputTokenPayload,
   resolveModelCapabilities,
+  resolveRuntimeContextWindow,
   selectedOutputTokenLimit,
 } from "../utils/generationLimits";
 import {
@@ -123,6 +136,7 @@ import {
 } from "../utils/attachmentOutbox";
 
 const DEFAULT_COMPOSER_ROWS = 4;
+const COMPOSER_HOVER_DELAY_MS = 600;
 const MAX_COMPOSER_ROWS = 72;
 const DEFAULT_TTS_MODEL = "tts-1";
 const DEFAULT_TTS_VOICE = "alloy";
@@ -311,6 +325,11 @@ const REGENERATION_CONTINUATION_METADATA_KEYS = [
   "tool_continue_semantic_signature",
   "tool_continue_signature_sha256",
   "tool_continue_semantic_signature_sha256",
+  "tool_continue_request_ids",
+  "tool_continue_evidence_request_ids",
+  "tool_continuation_final_answer",
+  "tool_continuation_attempt",
+  "tool_continuation_delivery_failed",
   "tool_continuation_rounds",
   "tool_continuation_limit_reached",
   "continuation_stop_reason",
@@ -1001,6 +1020,11 @@ const LIVE_STREAM_INPUT_TRANSCRIPT_DONE_TYPES = new Set([
   "input_audio_transcription.completed",
 ]);
 
+const LIVE_STREAM_INPUT_TRANSCRIPT_FAILED_TYPES = new Set([
+  "conversation.item.input_audio_transcription.failed",
+  "input_audio_transcription.failed",
+]);
+
 const LIVE_STREAM_ASSISTANT_TRANSCRIPT_DELTA_TYPES = new Set([
   "response.audio_transcript.delta",
   "response.output_audio_transcript.delta",
@@ -1383,6 +1407,8 @@ const getLiveStreamingStatusLabel = (phase) => {
       return "listening";
     case "transcribing":
       return "transcribing";
+    case "repeat-input":
+      return "Please speak again. No transcript was available.";
     case "assistant-thinking":
       return "thinking";
     case "assistant-speaking":
@@ -2097,6 +2123,16 @@ const resolveLiveStreamSourceLabel = (metadata = {}) => {
   return `live:${base}`;
 };
 
+const createLivePlaybackElement = (volume) => {
+  const audio = document.createElement("audio");
+  audio.autoplay = true;
+  audio.playsInline = true;
+  audio.hidden = true;
+  audio.volume = volume;
+  document.body.appendChild(audio);
+  return audio;
+};
+
 const resolveLiveSessionRuntime = (session, fallbackMode = "", fallbackModel = "") => {
   const runtime = session?.runtime && typeof session.runtime === "object" ? session.runtime : {};
   const providerCandidates = [
@@ -2182,6 +2218,10 @@ const resolveModeModel = (mode, state) => {
 const getMessageStatusBadge = (msg) => {
   if (!msg || typeof msg !== "object") return null;
   const meta = msg.metadata && typeof msg.metadata === "object" ? msg.metadata : {};
+  const status = typeof meta.status === "string" ? meta.status.trim().toLowerCase() : "";
+  if (status === "error" || meta.tool_continuation_delivery_failed) {
+    return { label: "error", tone: "error", title: "Generation ended with an error." };
+  }
   if (meta.unresolved_tool_loop) {
     return {
       label: "partial",
@@ -2206,10 +2246,6 @@ const getMessageStatusBadge = (msg) => {
       tone: "warn",
       title: "The provider stopped after reaching the configured output-token budget.",
     };
-  }
-  const status = typeof meta.status === "string" ? meta.status.trim().toLowerCase() : "";
-  if (status === "error") {
-    return { label: "error", tone: "error", title: "Generation ended with an error." };
   }
   if (status === "cancelled" || status === "canceled") {
     return {
@@ -2377,6 +2413,9 @@ const buildMessageMetadataRows = (
 
 const Chat = ({
     thoughts = [],
+    privateAnswer = null,
+    receivePrivateAnswer,
+    dismissPrivateAnswer,
     activeMessageId,
     setActiveMessageId,
     messageDelta,
@@ -2414,6 +2453,8 @@ const Chat = ({
   const visibleRequestOwnerRef = useRef(null);
   const latestRequestBySessionRef = useRef(new Map());
   const requestSessionRef = useRef(state.sessionId);
+  const { review, decide, dismiss: dismissRecallReview, withRecallReview } = useRecallReview(state.sessionId);
+  const sendHostedChat = (payload, options) => withRecallReview(payload, (body) => apiWrapper.chat(body, options));
   const currentConversationRef = useRef(state.conversation);
   currentConversationRef.current = state.conversation;
   const canApplyOwnedResponse = useCallback((owner, sessionId, originalMessage, conversation = currentConversationRef.current) => {
@@ -2523,6 +2564,8 @@ const Chat = ({
   const bottomSentinelRef = useRef(null);
   const messageRefs = useRef({});
   const roomRef = useRef(null);
+  const roomAudioTracksRef = useRef(new Map());
+  const gptLiveCallRef = useRef(null);
   const peerConnectionRef = useRef(null);
   const voiceChannelRef = useRef(null);
   const voiceStreamRef = useRef(null);
@@ -2635,7 +2678,7 @@ const Chat = ({
   const preferredMicDeviceId = String(state.preferredMicDeviceId || "");
   const preferredCameraDeviceId = String(state.preferredCameraDeviceId || "");
   const micInputGain = clamp(Number(state.micInputGain) || 1, 0.25, 2);
-  const outputVolume = clamp(Number(state.outputVolume) || 1, 0, 1.5);
+  const outputVolume = normalizeSpeakerVolume(state.outputVolume);
   const liveCameraDefaultEnabled = state.liveCameraDefaultEnabled === true;
   const selectedSttModel = String(state.sttModel || "gpt-realtime-whisper").trim();
   const selectedTtsModel = String(state.ttsModel || "tts-1").trim();
@@ -2979,6 +3022,7 @@ const Chat = ({
   const [hoverChainId, setHoverChainId] = useState(null);
   const [activeChainId, setActiveChainId] = useState(null);
   const [entryOpen, setEntryOpen] = useState(true);
+  const composerHoverTimer = useRef(null);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [composerRows, setComposerRows] = useState(DEFAULT_COMPOSER_ROWS);
   const [isChatWindowResizing, setIsChatWindowResizing] = useState(false);
@@ -3636,7 +3680,9 @@ const Chat = ({
   }, []);
 
   const clearVoiceAudioPipeline = useCallback(() => {
-    stopMediaStream(voiceStreamRef.current);
+    if (voiceStreamRef.current !== voiceSourceStreamRef.current) {
+      stopMediaStream(voiceStreamRef.current);
+    }
     stopMediaStream(voiceSourceStreamRef.current);
     voiceStreamRef.current = null;
     voiceSourceStreamRef.current = null;
@@ -3675,7 +3721,13 @@ const Chat = ({
     return video;
   }, [preferredCameraDeviceId]);
 
-  const createProcessedAudioInput = useCallback(async () => {
+  const ensureLiveSessionAttemptCurrent = useCallback((attemptId) => {
+    if (attemptId !== liveSessionAttemptRef.current) {
+      throw createLiveSessionCancelledError();
+    }
+  }, []);
+
+  const createProcessedAudioInput = useCallback(async (attemptId) => {
     if (!navigator?.mediaDevices?.getUserMedia) {
       throw new Error("Microphone access is not available in this browser.");
     }
@@ -3683,6 +3735,11 @@ const Chat = ({
     const rawStream = await navigator.mediaDevices.getUserMedia({
       audio: buildAudioConstraints(),
     });
+    // The browser can grant microphone permission after the user stops this session.
+    if (attemptId !== liveSessionAttemptRef.current) {
+      stopMediaStream(rawStream);
+      throw createLiveSessionCancelledError();
+    }
     voiceSourceStreamRef.current = rawStream;
     const AudioContextCtor =
       typeof window !== "undefined"
@@ -3700,6 +3757,7 @@ const Chat = ({
       } catch (err) {
         void err;
       }
+      ensureLiveSessionAttemptCurrent(attemptId);
     }
     const source = audioContext.createMediaStreamSource(rawStream);
     const gainNode = audioContext.createGain();
@@ -3711,7 +3769,13 @@ const Chat = ({
     const processedStream = destination.stream;
     voiceStreamRef.current = processedStream;
     return { stream: processedStream };
-  }, [buildAudioConstraints, clearVoiceAudioPipeline, micInputGain]);
+  }, [
+    buildAudioConstraints,
+    clearVoiceAudioPipeline,
+    ensureLiveSessionAttemptCurrent,
+    micInputGain,
+    stopMediaStream,
+  ]);
 
   const stopMicTest = useCallback(() => {
     const micTest = micTestRef.current;
@@ -3949,6 +4013,7 @@ const Chat = ({
   );
 
   const enableLiveCamera = useCallback(async () => {
+    if (gptLiveCallRef.current) throw new Error("GPT-Live supports audio in this trial.");
     if (!navigator?.mediaDevices?.getUserMedia) {
       throw new Error("Camera access is not available in this browser.");
     }
@@ -3960,6 +4025,7 @@ const Chat = ({
   }, [attachLiveVisualTrack, buildCameraConstraints]);
 
   const enableLiveScreenShare = useCallback(async () => {
+    if (gptLiveCallRef.current) throw new Error("GPT-Live supports audio in this trial.");
     if (!navigator?.mediaDevices?.getDisplayMedia) {
       throw new Error("Desktop capture is not available in this browser.");
     }
@@ -3996,12 +4062,6 @@ const Chat = ({
     }
   }, []);
 
-  const ensureLiveSessionAttemptCurrent = useCallback((attemptId) => {
-    if (attemptId !== liveSessionAttemptRef.current) {
-      throw createLiveSessionCancelledError();
-    }
-  }, []);
-
   const flushQueuedRealtimeAssistantResponse = useCallback(() => {
     const lifecycle = realtimeResponseLifecycleRef.current;
     if (!lifecycle.queued || lifecycle.active || lifecycle.requested) {
@@ -4031,6 +4091,7 @@ const Chat = ({
         const res = await axios.get("/api/tools/specs", {
           params: { workflow: "live" },
         });
+        if (voiceChannelRef.current !== channel) return false;
         const tools = Array.isArray(res?.data?.tools) ? res.data.tools : [];
         const usedRealtimeToolNames = new Set();
         const nextRealtimeToolNameMap = {};
@@ -4096,8 +4157,8 @@ const Chat = ({
       } finally {
         if (realtimeToolSetupPromiseRef.current === setupPromise) {
           realtimeToolSetupPromiseRef.current = null;
+          flushQueuedRealtimeAssistantResponse();
         }
-        flushQueuedRealtimeAssistantResponse();
       }
     })();
     realtimeToolSetupPromiseRef.current = setupPromise;
@@ -4358,6 +4419,14 @@ const Chat = ({
   const stopLiveVoiceSession = useCallback(() => {
     finalizeCurrentLiveTurn({ partial: true, clearTranscript: true });
     liveSessionAttemptRef.current += 1;
+    const liveCall = gptLiveCallRef.current;
+    gptLiveCallRef.current = null;
+    liveCall?.close();
+    for (const [track, element] of roomAudioTracksRef.current) {
+      track.detach(element);
+      element.remove();
+    }
+    roomAudioTracksRef.current.clear();
     sendRealtimeClientEvent({ type: "response.cancel" });
     sendRealtimeClientEvent({ type: "input_audio_buffer.clear" });
     if (voiceChannelRef.current) {
@@ -4425,6 +4494,7 @@ const Chat = ({
     if (!payload || typeof payload !== "object") return;
     const type = typeof payload.type === "string" ? payload.type : "";
     if (type === "input_audio_buffer.speech_started") {
+      liveStreamStateRef.current.latestInputItemId = payload.item_id || null;
       realtimeResponseLifecycleRef.current = createRealtimeResponseLifecycleState();
       setLiveStreamingPhase("user-speaking");
       if (!liveStreamStateRef.current.currentTurn) {
@@ -4438,6 +4508,7 @@ const Chat = ({
     }
     if (type === "input_audio_buffer.committed") {
       const itemId = String(payload.item_id || payload.item?.id || "").trim();
+      liveStreamStateRef.current.latestInputItemId = itemId || null;
       if (!liveStreamStateRef.current.currentTurn) {
         const turnId = createClientMessageId("live");
         liveStreamStateRef.current.currentTurn = {
@@ -4482,7 +4553,7 @@ const Chat = ({
         if (liveStreamStateRef.current.currentTurn && itemId) {
           liveStreamStateRef.current.currentTurn.userItemId = itemId;
         }
-        const transcript = extractRealtimeTranscriptText({ item });
+        const transcript = extractRealtimeTranscriptText({ item }).trim();
         if (transcript) {
           commitLiveUserTranscript(transcript, { itemId });
           requestRealtimeAssistantResponse();
@@ -4512,16 +4583,27 @@ const Chat = ({
       }
       return;
     }
-    if (LIVE_STREAM_INPUT_TRANSCRIPT_DONE_TYPES.has(type)) {
-      const transcript = extractRealtimeTranscriptText(payload);
+    const transcriptCompleted = LIVE_STREAM_INPUT_TRANSCRIPT_DONE_TYPES.has(type);
+    if (transcriptCompleted || LIVE_STREAM_INPUT_TRANSCRIPT_FAILED_TYPES.has(type)) {
+      const transcript = transcriptCompleted ? extractRealtimeTranscriptText(payload).trim() : "";
       const itemId = String(
         payload.item_id || payload.item?.id || payload.transcript_id || "",
       ).trim();
       if (transcript) {
         commitLiveUserTranscript(transcript, { itemId });
         requestRealtimeAssistantResponse();
+        setLiveStreamingPhase("assistant-thinking");
+        return;
       }
-      setLiveStreamingPhase("assistant-thinking");
+      const liveState = liveStreamStateRef.current;
+      // A delayed transcription failure must not dismiss a newer utterance or a reply in progress.
+      if (itemId && liveState.latestInputItemId && itemId !== liveState.latestInputItemId) {
+        return;
+      }
+      const response = realtimeResponseLifecycleRef.current;
+      if (response.active || response.requested || response.queued) return;
+      finalizeCurrentLiveTurn({ partial: true, clearTranscript: true });
+      setLiveStreamingPhase("repeat-input");
       return;
     }
     if (type === "response.function_call_arguments.delta") {
@@ -4696,7 +4778,7 @@ const Chat = ({
       realtimePendingToolCallsRef.current = new Set();
       realtimeResponseLifecycleRef.current = createRealtimeResponseLifecycleState();
 
-      const { stream: localStream } = await createProcessedAudioInput();
+      const { stream: localStream } = await createProcessedAudioInput(attemptId);
       ensureLiveSessionAttemptCurrent(attemptId);
       voiceStreamRef.current = localStream;
 
@@ -4707,16 +4789,10 @@ const Chat = ({
       });
       liveVisualSenderRef.current = videoTransceiver.sender;
 
-      const audioElement = document.createElement("audio");
-      audioElement.autoplay = true;
-      audioElement.playsInline = true;
-      audioElement.setAttribute("aria-hidden", "true");
-      audioElement.style.display = "none";
-      audioElement.volume = outputVolume;
+      const audioElement = createLivePlaybackElement(outputVolume);
       audioElement.onplaying = () => setSpeaking(true);
       audioElement.onpause = () => setSpeaking(false);
       audioElement.onended = () => setSpeaking(false);
-      document.body.appendChild(audioElement);
       remoteAudioRef.current = audioElement;
 
       peer.ontrack = (event) => {
@@ -4729,9 +4805,8 @@ const Chat = ({
         }
       };
       peer.onconnectionstatechange = () => {
-        if (["failed", "disconnected", "closed"].includes(peer.connectionState)) {
-          stopLiveVoiceSession();
-        }
+        if (attemptId !== liveSessionAttemptRef.current) return;
+        if (["failed", "disconnected", "closed"].includes(peer.connectionState)) stopLiveVoiceSession();
       };
 
       localStream.getTracks().forEach((track) => peer.addTrack(track, localStream));
@@ -4739,12 +4814,15 @@ const Chat = ({
       const dataChannel = peer.createDataChannel("oai-events");
       voiceChannelRef.current = dataChannel;
       dataChannel.addEventListener("open", () => {
+        if (attemptId !== liveSessionAttemptRef.current) return;
         configureRealtimeTools().catch(() => {});
       });
       dataChannel.addEventListener("message", (event) => {
+        if (attemptId !== liveSessionAttemptRef.current) return;
         handleRealtimeVoiceEvent(event.data);
       });
       dataChannel.addEventListener("close", () => {
+        if (attemptId !== liveSessionAttemptRef.current) return;
         realtimeResponseLifecycleRef.current = createRealtimeResponseLifecycleState();
         setSpeaking(false);
         if (liveStreamStateRef.current.sessionId) {
@@ -4755,6 +4833,7 @@ const Chat = ({
       const offer = await peer.createOffer();
       ensureLiveSessionAttemptCurrent(attemptId);
       await peer.setLocalDescription(offer);
+      ensureLiveSessionAttemptCurrent(attemptId);
 
       const response = await fetch(connectUrl, {
         method: "POST",
@@ -4805,25 +4884,110 @@ const Chat = ({
     ],
   );
 
+  const startGptLiveVoice = async (session, attemptId) => {
+    const Peer = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+    if (!Peer) throw new Error("This browser does not support WebRTC live streaming.");
+    const { stream } = await createProcessedAudioInput(attemptId);
+    ensureLiveSessionAttemptCurrent(attemptId);
+    const audio = createLivePlaybackElement(outputVolume);
+    remoteAudioRef.current = audio;
+    const runtime = resolveLiveSessionRuntime(session, "api", session.model);
+    let startedAt;
+    let sessionId;
+    const call = createGptLiveCall({
+      peer: new Peer(), stream, audio,
+      exchangeOffer: async (sdp, signal) => {
+        const { data } = await axios.post("/api/voice/live/offer", { sdp }, { signal, timeout: 40000 });
+        return data;
+      },
+      listFloatTools: async (signal) => {
+        const { data } = await axios.post("/api/tools/invoke", {
+          name: "help", args: { detail: "names", max_tools: 6 },
+          workflow: "live", session_id: state.sessionId,
+        }, { signal });
+        const names = data?.result?.data?.tools;
+        if (!data?.result?.ok || !Array.isArray(names)) throw new Error("Tool lookup unavailable.");
+        return names.filter((name) => typeof name === "string" && /^[a-zA-Z0-9_.-]{1,64}$/.test(name)).slice(0, 6);
+      },
+      onStarted: (id) => {
+        if (attemptId !== liveSessionAttemptRef.current) return;
+        startedAt = Date.now();
+        sessionId = id;
+        liveStreamStateRef.current = { sessionId, currentTurn: null, runtime };
+        setLiveStreamingPhase("listening");
+        setLiveSessionPending(false);
+        setRecording(true);
+      },
+      onCaptions: (groups, persist) => {
+        if (!sessionId) return;
+        if (attemptId === liveSessionAttemptRef.current) {
+          setLiveStreamingTranscript({
+            user: groups.filter((group) => group.role === "user").at(-1)?.text || "",
+            assistant: groups.filter((group) => group.role === "ai").at(-1)?.text || "",
+          });
+        }
+        setState((prev) => {
+          if (prev.sessionId !== state.sessionId) return prev;
+          const conversation = mergeLiveCaptions(prev.conversation, groups, { sessionId, startedAt, runtime });
+          const history = persist
+            ? syncHistoryFromConversation(prev.sessionId, conversation)
+            : buildHistoryFromConversation(conversation);
+          return { ...prev, conversation, history };
+        });
+      },
+      onPlaybackError: () => setError("GPT-Live audio playback was blocked by the browser."),
+      onEnded: (detail) => {
+        if (attemptId === liveSessionAttemptRef.current) stopLiveVoiceSession();
+        if (detail && liveSessionAttemptRef.current === attemptId + 1) setError(detail);
+      },
+    });
+    gptLiveCallRef.current = call;
+    await call.connect();
+  };
+
   const startLiveKitVoice = useCallback(async (session, attemptId) => {
     if (!session?.token) {
       throw new Error("Voice session did not include a LiveKit token.");
     }
     const room = new Room();
+    roomRef.current = room;
+    room.on(RoomEvent.TrackSubscribed, (track) => {
+      if (attemptId !== liveSessionAttemptRef.current || track.kind !== "audio" ||
+          roomAudioTracksRef.current.has(track)) return;
+      const element = track.attach();
+      element.volume = outputVolume;
+      element.hidden = true;
+      document.body.appendChild(element);
+      roomAudioTracksRef.current.set(track, element);
+      element.play()?.catch(() => {
+        if (attemptId === liveSessionAttemptRef.current) setError("LiveKit audio playback was blocked by the browser.");
+      });
+    });
+    room.on(RoomEvent.TrackUnsubscribed, (track) => {
+      const element = roomAudioTracksRef.current.get(track);
+      if (!element) return;
+      track.detach(element);
+      element.remove();
+      roomAudioTracksRef.current.delete(track);
+    });
+    room.on(RoomEvent.Disconnected, () => {
+      if (attemptId === liveSessionAttemptRef.current) stopLiveVoiceSession();
+    });
     await room.connect(session.url, session.token, {
       autoSubscribe: true,
     });
+    if (attemptId !== liveSessionAttemptRef.current) await room.disconnect();
     ensureLiveSessionAttemptCurrent(attemptId);
     room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
+      if (attemptId !== liveSessionAttemptRef.current) return;
       const remoteSpeaking = speakers.some((participant) => !participant.isLocal);
       setSpeaking(remoteSpeaking);
     });
-    const { stream } = await createProcessedAudioInput();
+    const { stream } = await createProcessedAudioInput(attemptId);
     ensureLiveSessionAttemptCurrent(attemptId);
     voiceStreamRef.current = stream;
     await room.localParticipant.publishTrack(stream.getAudioTracks()[0]);
     ensureLiveSessionAttemptCurrent(attemptId);
-    roomRef.current = room;
     realtimePendingToolCallsRef.current = new Set();
     realtimeResponseLifecycleRef.current = createRealtimeResponseLifecycleState();
     liveStreamStateRef.current = {
@@ -4839,7 +5003,7 @@ const Chat = ({
     setLiveStreamingPhase("listening");
     setLiveSessionPending(false);
     setRecording(true);
-  }, [createProcessedAudioInput, ensureLiveSessionAttemptCurrent, state]);
+  }, [createProcessedAudioInput, ensureLiveSessionAttemptCurrent, outputVolume, state, stopLiveVoiceSession]);
 
   const toggleCollapseAllTools = useCallback(() => {
     setCollapseAllTools((prev) => !prev);
@@ -5041,21 +5205,25 @@ const Chat = ({
     requestSessionRef.current = state.sessionId;
     visibleRequestOwnerRef.current = null;
     clearActiveRequest();
+    // An unfinished Realtime turn belongs to the conversation we just left.
+    liveStreamStateRef.current.currentTurn = null;
+    stopLiveVoiceSession();
     setLoading(false);
     setIsStreaming(false);
     setRegeneratingMessageId(null);
     setError(null);
     setBanner(null);
     setActiveMessageId?.(null);
-  }, [state.sessionId, clearActiveRequest, setActiveMessageId]);
+  }, [state.sessionId, clearActiveRequest, setActiveMessageId, stopLiveVoiceSession]);
   const abortActiveRequest = useCallback((reason = "user_cancelled") => {
+    dismissRecallReview();
     if (activeRequestRef.current && typeof activeRequestRef.current.abort === "function") {
       const controller = activeRequestRef.current;
       if (!controller.signal?.aborted) {
         controller.abort(reason);
       }
     }
-  }, []);
+  }, [dismissRecallReview]);
   const isUserCancelledError = (err) =>
     Boolean(
       err &&
@@ -5357,7 +5525,7 @@ const Chat = ({
         endpoint = "/api/llm/generate",
         allowRetry = true,
       } = options;
-      const attemptRequest = async (attemptIndex) => {
+      const attemptRequest = async (attemptIndex, body = payload) => {
         const timeoutMs = computeAdaptiveTimeoutMs(text, attemptIndex);
         const canAbort = typeof AbortController !== "undefined";
         const controller = canAbort ? new AbortController() : null;
@@ -5383,7 +5551,7 @@ const Chat = ({
         try {
           const response = await axios.post(
             endpoint,
-            payload,
+            body,
             controller
               ? { signal: controller.signal, timeout: 0 }
               : { timeout: timeoutMs },
@@ -5444,6 +5612,7 @@ const Chat = ({
         return false;
       };
       try {
+        if (endpoint === "/api/chat") return await withRecallReview(payload, (body) => attemptRequest(0, body));
         return await attemptRequest(0);
       } catch (err) {
         if (!allowRetry || !shouldRetry(err)) {
@@ -5453,7 +5622,7 @@ const Chat = ({
         return attemptRequest(1);
       }
     },
-    [clearActiveRequest, computeAdaptiveTimeoutMs, isUserCancelledError],
+    [clearActiveRequest, computeAdaptiveTimeoutMs, isUserCancelledError, withRecallReview],
   );
   useEffect(() => {
     if (window.mermaid) {
@@ -5836,6 +6005,29 @@ const Chat = ({
     document.addEventListener("keydown", handleEscape);
     return () => document.removeEventListener("keydown", handleEscape);
   }, [browserSessionPopup]);
+
+  const cancelComposerHover = useCallback(() => {
+    clearTimeout(composerHoverTimer.current);
+    composerHoverTimer.current = null;
+  }, []);
+
+  useEffect(() => cancelComposerHover, [cancelComposerHover, entryOpen, state.sessionId]);
+
+  const changeComposerVisibility = (open) => {
+    cancelComposerHover();
+    setAttachmentMenuOpen(false);
+    setChatSettingsOpen(false);
+    setEntryOpen(open);
+  };
+
+  const scheduleComposerHover = (event, open) => {
+    cancelComposerHover();
+    if (event.pointerType === "touch" || event.buttons !== 0) return;
+    composerHoverTimer.current = setTimeout(
+      () => changeComposerVisibility(open),
+      COMPOSER_HOVER_DELAY_MS,
+    );
+  };
 
   const focusComposerInput = useCallback(() => {
     const candidate =
@@ -6267,6 +6459,7 @@ const Chat = ({
     if (remoteAudioRef.current) {
       remoteAudioRef.current.volume = outputVolume;
     }
+    for (const element of roomAudioTracksRef.current.values()) element.volume = outputVolume;
     if (ttsAudioRef.current) {
       ttsAudioRef.current.volume = outputVolume;
     }
@@ -6461,6 +6654,7 @@ const Chat = ({
     setLoading(true);
     setIsStreaming(true);
     const msgId = createClientMessageId("msg");
+    requestOwner.messageId = msgId;
     setActiveMessageId && setActiveMessageId(msgId);
     debugLog("Sending message:", displayMessage);
 
@@ -6533,7 +6727,7 @@ const Chat = ({
           activeRequestRef.current = controller;
         }
         try {
-          const res = await apiWrapper.chat(
+          const res = await sendHostedChat(
             {
               message: effectiveMessage,
               mode: "api",
@@ -6767,6 +6961,18 @@ const Chat = ({
         (visibleRequestOwnerRef.current !== requestOwner &&
           ["complete", "completed", "cancelled", "canceled", "error", "timeout", "partial"].includes(savedMessage?.metadata?.status))
       ) return;
+      if (err?.recallReviewCancelled && visibleRequestOwnerRef.current === requestOwner) {
+        setMessage((draft) => draft || rawDisplayMessage);
+        setState((prev) => {
+          if (prev.sessionId !== submissionSessionId) return prev;
+          const conversation = prev.conversation.filter((entry) => entry?.id !== msgId && entry?.id !== `${msgId}:user`);
+          const history = prev.history.slice();
+          if (history.at(-1)?.role === "user" && history.at(-1)?.text === displayMessage) history.pop();
+          persistHistorySnapshot(submissionSessionId, history);
+          return { ...prev, conversation, history };
+        });
+        return;
+      }
       if (err?.code === "REQUEST_OUTCOME_UNKNOWN") {
         setError(null);
         setBanner({
@@ -6907,7 +7113,9 @@ const Chat = ({
                   entry.text && entry.text.trim()
                     ? entry.text
                     : "(response stopped)",
-                metadata: { ...(entry.metadata || {}), status: "cancelled" },
+                metadata: { ...(entry.metadata || {}), status: "cancelled",
+                  tool_response_pending: false, inline_tool_continuation_pending: false,
+                  tool_result_continuation_pending: false },
               }
             : entry,
         ),
@@ -6946,7 +7154,7 @@ const Chat = ({
       state.conversation[idx - 1]?.metadata?.vision?.workflow || "auto";
     if (!userText.trim()) return;
     const submissionSessionId = state.sessionId;
-    const requestOwner = {};
+    const requestOwner = { messageId: msg.id };
     visibleRequestOwnerRef.current = requestOwner;
     latestRequestBySessionRef.current.set(submissionSessionId, requestOwner);
     abortActiveRequest();
@@ -6975,7 +7183,7 @@ const Chat = ({
           activeRequestRef.current = controller;
         }
         try {
-          const res = await apiWrapper.chat(
+          const res = await sendHostedChat(
             {
               message: userText,
               mode: "api",
@@ -7316,6 +7524,7 @@ const Chat = ({
     (msg) => {
       if (!msg || typeof msg !== "object") return false;
       const meta = msg.metadata && typeof msg.metadata === "object" ? msg.metadata : {};
+      if (meta.status === "error" || meta.tool_continuation_delivery_failed || failedToolContinuationAttempt(meta)) return false;
       if (meta.unresolved_tool_loop) return true;
       if (!hasInvokedToolResults(msg)) return false;
       const status = typeof meta.status === "string" ? meta.status.trim().toLowerCase() : "";
@@ -7340,9 +7549,11 @@ const Chat = ({
     async (msg, options = {}) => {
       if (!msg || !msg.id) return;
       const submissionSessionId = state.sessionId;
-      const requestOwner = {};
+      const requestOwner = { messageId: msg.id };
+      const retryAttempt = options.retryFailedAttempt;
       let continuationLockKey = "";
       let continuationLockAcquired = false;
+      let continuationController;
       try {
         const overrideTarget =
           options && typeof options === "object" ? options.continueTarget : null;
@@ -7423,34 +7634,42 @@ const Chat = ({
         latestRequestBySessionRef.current.set(submissionSessionId, requestOwner);
         abortActiveRequest();
         clearActiveRequest();
+        continuationController = new AbortController();
+        activeRequestRef.current = continuationController;
         setError(null);
         setLoading(true);
         setIsStreaming(true);
         setActiveMessageId && setActiveMessageId(msg.id);
-        const res = await axios.post("/api/chat/continue", {
+        const showPrivateAnswer = receivePrivateAnswer?.(submissionSessionId, msg.id);
+        const data = await postToolContinuation({
           session_id: state.sessionId,
           message_id: msg.id,
           model: resolvedModel,
           mode: resolvedMode,
           workflow: overrideWorkflow || workflowProfile,
           // Provide fallback results so denials can still unblock continuation.
-          tools: toolPayload,
+          tools: retryAttempt ? toolPayload.map((tool) => ({ id: tool.id || tool.request_id })) : toolPayload,
+          ...(retryAttempt ? { retry_failed_continuation_attempt: retryAttempt } : {}),
           ...generationControlPayload,
-        });
+        }, msg.metadata, { signal: continuationController.signal });
         if (!canApplyOwnedResponse(requestOwner, submissionSessionId, msg)) return;
-        if (res?.data?.error) {
-          throw new Error(res.data.error);
+        const md = toolContinuationResponseMetadata(data?.metadata || {});
+        const currentMessage = currentConversationRef.current?.find((entry) => entry?.id === msg.id);
+        if (!shouldApplyToolContinuationResponse(currentMessage?.metadata, md, msg.metadata)) return;
+        if (data?.error) {
+          throw new Error(data.error);
         }
-        const aiContinuation = res.data?.message || "";
-        const continuationThought = res.data?.thought || "";
-        const md = res.data?.metadata || {};
-        const returnedTools = Array.isArray(res.data?.tools_used) ? res.data.tools_used : [];
+        showPrivateAnswer?.(data?.private_memory_answer);
+        const aiContinuation = data?.message || "";
+        const continuationThought = data?.thought || "";
+        const returnedTools = Array.isArray(data?.tools_used) ? data.tools_used : [];
         setState((prev) => {
           if (prev.sessionId !== submissionSessionId || !canApplyOwnedResponse(requestOwner, submissionSessionId, msg, prev.conversation)) return prev;
           const updated = Array.isArray(prev.conversation) ? [...prev.conversation] : [];
           const mIdx = updated.findIndex((m) => m && m.id === msg.id);
+          if (mIdx === -1 || !shouldApplyToolContinuationResponse(updated[mIdx]?.metadata, md, msg.metadata)) return prev;
           if (mIdx !== -1) {
-            const existingText = updated[mIdx]?.text || "";
+            const existingText = retryAttempt ? "" : updated[mIdx]?.text || "";
             const joined = mergeContinuationText(
               existingText,
               aiContinuation,
@@ -7487,8 +7706,13 @@ const Chat = ({
               }
             });
             const nextMetadataBase = {
-              ...(updated[mIdx]?.metadata || {}),
-              ...(md || {}),
+              ...mergeAssistantMessageMetadata(
+                retryAttempt && updated[mIdx]?.metadata?.status === "error"
+                  ? clearRegenerationContinuationMetadata(updated[mIdx]?.metadata)
+                  : updated[mIdx]?.metadata,
+                md,
+              ),
+              tool_continuation_delivery_failed: false,
               ...(Object.prototype.hasOwnProperty.call(
                 md && typeof md === "object" ? md : {},
                 "tool_response_pending",
@@ -7543,6 +7767,9 @@ const Chat = ({
             }
             updated[mIdx] = updatedEntry;
           }
+          if (retryAttempt) {
+            return { ...prev, conversation: updated, history: syncHistoryFromConversation(submissionSessionId, updated) };
+          }
           const hist = Array.isArray(prev.history) ? [...prev.history] : [];
           if (hist.length && hist[hist.length - 1].role === "ai") {
             const last = hist[hist.length - 1].text || "";
@@ -7567,13 +7794,16 @@ const Chat = ({
         });
         applySubchatControlFromTools(returnedTools);
       } catch (err) {
+        if (continuationController?.signal.aborted || err?.code === "ERR_CANCELED") return;
         if (!canApplyOwnedResponse(requestOwner, submissionSessionId, msg)) return;
         const detail =
           (err && err.response && err.response.data && (err.response.data.detail || err.response.data.message)) ||
           err?.message ||
           "Continue failed";
         setError(detail);
+        setState((prev) => markToolContinuationDeliveryFailed(prev, submissionSessionId, msg.id, msg.metadata || {}));
       } finally {
+        if (continuationController && activeRequestRef.current === continuationController) clearActiveRequest();
         if (continuationLockAcquired) {
           releaseToolContinuationLock(continuationLockKey);
         }
@@ -7591,8 +7821,10 @@ const Chat = ({
     buildToolOutcomeResult,
     canApplyOwnedResponse,
     clearActiveRequest,
+    receivePrivateAnswer,
     setActiveMessageId,
     setState,
+    syncHistoryFromConversation,
     state.apiModel,
     state.backendMode,
     state.localModel,
@@ -7604,6 +7836,7 @@ const Chat = ({
   const maybeContinueAfterTools = useCallback(
     async (msgBase, toolsOverride = null, continueTarget = null) => {
       if (!msgBase || !msgBase.id) return;
+      if (isFinalToolContinuation(msgBase.metadata)) return;
       const tools = Array.isArray(toolsOverride) ? toolsOverride : msgBase.tools;
       const messageForContinuation = { ...msgBase, tools };
       if (!canContinueMessage(messageForContinuation)) return;
@@ -7636,6 +7869,7 @@ const Chat = ({
       if (!entry || entry.role !== "ai") return false;
       const metadata =
         entry.metadata && typeof entry.metadata === "object" ? entry.metadata : {};
+      if (metadata.status === "error" || metadata.tool_continuation_delivery_failed) return false;
       return (
         (metadata.inline_tool_continuation_pending === true ||
           metadata.tool_result_continuation_pending === true) &&
@@ -8213,6 +8447,8 @@ const Chat = ({
   );
 
   const handleKeyDown = (e) => {
+    // Enter and the arrow keys belong to the input method while it selects a candidate.
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     const selectionStart =
       typeof e?.target?.selectionStart === "number" ? e.target.selectionStart : composerCursor;
     const selectionEnd =
@@ -8867,30 +9103,21 @@ const Chat = ({
       });
       ensureLiveSessionAttemptCurrent(attemptId);
       const session = res?.data || {};
-      if (
-        session.provider === "openai-realtime" ||
-        typeof session.client_secret === "string"
-      ) {
-        await startOpenAiRealtimeVoice(session, attemptId);
-        ensureLiveSessionAttemptCurrent(attemptId);
-        if (liveCameraDefaultEnabled) {
-          await enableLiveCamera().catch((err) => {
-            console.error("default live camera failed", err);
-            setLiveVisualError(getRequestErrorDetail(err, "Camera access failed."));
-          });
-        }
+      const protocol = resolveVoiceProtocol(session);
+      if (protocol === "openai-live") {
+        await startGptLiveVoice(session, attemptId);
         return;
       }
-      if (
-        session.transport === "local-bridge" ||
-        session.provider === "float-local-live"
-      ) {
-        throw new Error(
-          session.detail ||
-            "Local live bridge is selected, but browser duplex audio is not wired yet.",
-        );
+      if (protocol === "openai-realtime") {
+        await startOpenAiRealtimeVoice(session, attemptId);
+      } else if (protocol === "livekit") {
+        await startLiveKitVoice(session, attemptId);
+      } else {
+        const detail = protocol === "local-bridge"
+          ? "Use the microphone to record a message with your selected speech-to-text model."
+          : "The selected live voice provider is unavailable.";
+        throw new Error(session.detail || detail);
       }
-      await startLiveKitVoice(session, attemptId);
       ensureLiveSessionAttemptCurrent(attemptId);
       if (liveCameraDefaultEnabled) {
         await enableLiveCamera().catch((err) => {
@@ -8899,7 +9126,7 @@ const Chat = ({
         });
       }
     } catch (err) {
-      if (isLiveSessionCancelledError(err)) {
+      if (attemptId !== liveSessionAttemptRef.current || isLiveSessionCancelledError(err)) {
         return;
       }
       console.error("voice connect failed", err);
@@ -8918,7 +9145,9 @@ const Chat = ({
   };
 
   useEffect(() => {
+    window.addEventListener("pagehide", stopLiveVoiceSession);
     return () => {
+      window.removeEventListener("pagehide", stopLiveVoiceSession);
       stopLiveVoiceSession();
     };
   }, [stopLiveVoiceSession]);
@@ -9052,9 +9281,8 @@ const Chat = ({
         Math.min(20000, Number(compactionSuggestion.recommended_summary_chars)),
       )
     : null;
-  const contextWindowTokens = Number.isFinite(Number(state.maxContextLength))
-    ? Math.max(1024, Number(state.maxContextLength))
-    : null;
+  const localProvider = state.backendMode === "local" && resolveConfiguredLocalModel(state);
+  const { tokens: contextWindowTokens } = resolveRuntimeContextWindow(state);
   const compactionKeepLast = Math.min(
     200,
     Math.max(
@@ -9090,22 +9318,35 @@ const Chat = ({
     ].some((pattern) => text.includes(pattern));
   }, []);
   const buildCompactionPayload = useCallback(
-    () => {
+    async () => {
       const payload = {
         conversation_id: state.sessionId,
         keep_last: compactionKeepLast,
         max_summary_chars: suggestedSummaryChars ?? 6000,
         summary_mode: compactionSummaryMode,
       };
-      if (contextWindowTokens) {
-        payload.context_window_tokens = contextWindowTokens;
+      let tokens = contextWindowTokens;
+      if (isLocalRuntimeEntry(localProvider)) {
+        try {
+          const { data } = await axios.get("/api/llm/provider/status", {
+            params: { provider: localProvider, quick: true },
+          });
+          tokens = resolveRuntimeContextWindow(
+            { backendMode: "local", localModel: localProvider },
+            { providerRuntime: data?.runtime },
+          ).tokens;
+        } catch {
+          // Planning can use its default when the provider cannot report a window.
+        }
       }
+      if (tokens) payload.context_window_tokens = tokens;
       return payload;
     },
     [
       compactionKeepLast,
       compactionSummaryMode,
       contextWindowTokens,
+      localProvider,
       state.sessionId,
       suggestedSummaryChars,
     ],
@@ -9119,12 +9360,13 @@ const Chat = ({
     setCompactionPhaseLabel("Estimating conversation context budget");
     setCompactionElapsedMs(null);
     try {
-      const response = await axios.post(
-        "/api/conversations/compact/plan",
-        buildCompactionPayload(),
-      );
+      const request = await buildCompactionPayload();
+      const response = await axios.post("/api/conversations/compact/plan", request);
       const payload = response?.data || null;
-      setCompactionSuggestion(payload);
+      setCompactionSuggestion(payload && {
+        ...payload,
+        usedPlanningDefault: !request.context_window_tokens,
+      });
       if (payload) {
         setCompactionStatus(
           `Context budget ${String(payload.status || "pressure").replace(/_/g, " ")}. Keep ${payload.recommended_keep_last || "recent"} messages and summarize the rest.`,
@@ -9156,7 +9398,7 @@ const Chat = ({
     try {
       const response = await axios.post(
         "/api/conversations/compact/preview",
-        buildCompactionPayload(),
+        await buildCompactionPayload(),
       );
       const payload = response?.data || {};
       setCompactionPreview(payload);
@@ -9192,7 +9434,7 @@ const Chat = ({
     setCompactionElapsedMs(null);
     try {
       const response = await axios.post("/api/conversations/compact/write", {
-        ...buildCompactionPayload(),
+        ...(await buildCompactionPayload()),
         target_conversation_id: "",
         replace: false,
       });
@@ -9233,6 +9475,7 @@ const Chat = ({
       : "";
   const liveStreamingActive =
     recording || liveSessionPending || liveStreamingPhase === "connecting";
+  const liveAudioOnly = Boolean(gptLiveCallRef.current);
   const attachmentCameraLabel = recording
     ? "Live camera"
     : cameraOpen ? "Close camera" : "Take photo";
@@ -9384,7 +9627,8 @@ const Chat = ({
                       type="button"
                       className="chip"
                       onClick={toggleLiveCamera}
-                      disabled={cameraBusy}
+                      disabled={cameraBusy || liveAudioOnly}
+                      title={liveAudioOnly ? "GPT-Live supports audio in this trial." : undefined}
                     >
                       {recording
                         ? liveVisualMode === "camera"
@@ -9532,7 +9776,7 @@ const Chat = ({
                     id="chat-output-volume"
                     type="range"
                     min="0"
-                    max="150"
+                    max="100"
                     step="5"
                     value={Math.round(outputVolume * 100)}
                     onChange={(event) =>
@@ -9883,6 +10127,7 @@ const Chat = ({
       : null;
   return (
     <>
+    <RecallReviewDialog review={review} decide={decide} />
     <div className="chat-container" ref={chatContainerRef}>
       {state.backendMode === "api" && state.apiStatus !== "online" && (
         <div className="api-warning">
@@ -9938,6 +10183,9 @@ const Chat = ({
                 <span>
                   Estimated history {formatCompactionCount(compactionSuggestion?.estimated_history_tokens)} of{" "}
                   {formatCompactionCount(compactionSuggestion?.usable_history_tokens)} usable tokens.
+                  {compactionSuggestion?.usedPlanningDefault && (
+                    <> This plan assumes a {formatCompactionCount(compactionSuggestion.context_window_tokens)}-token window because the model window is unknown.</>
+                  )}
                 </span>
                 <span>
                   Recommendation: keep latest {formatCompactionCount(compactionSuggestion?.recommended_keep_last)} messages and summarize the rest.
@@ -10066,6 +10314,10 @@ const Chat = ({
               ? buildThoughtBlocks(displayMsg.thoughts)
               : [];
           const resolvedTools = isRegeneratingMessage ? [] : resolveMessageTools(displayMsg);
+          const failureNotice = isAssistantMessage && !isRegeneratingMessage &&
+            toolContinuationFailureNotice(displayMsg, resolvedTools);
+          const retryAttempt = idx === state.conversation.length - 1 &&
+            failedToolContinuationAttempt(displayMsg.metadata);
           const messageSourceLabel =
             isAssistantMessage ? getMessageSourceLabel(displayMsg) : "";
           const messageStatusBadge =
@@ -10132,6 +10384,7 @@ const Chat = ({
               )}
               <RagContextPanel
                 matches={ragMatches}
+                status={isAssistantMessage && !isRegeneratingMessage ? displayMsg?.metadata?.rag?.status : undefined}
                 defaultOpen={false}
                 className="message-rag-context"
                 onToggle={(open) => {
@@ -10159,6 +10412,15 @@ const Chat = ({
                 : isRegeneratingMessage
                   ? null
                   : renderContent(displayMsg, idx, resolvedTools)}
+              {privateAnswer && !isRegeneratingMessage && privateAnswer.messageId === messageId &&
+                privateAnswer.sessionId === state.sessionId && (
+                <section className="private-history-answer" aria-label="Private memory answer">
+                  <header><strong>Private answer · This tab only</strong>
+                    <button type="button" className="chip" onClick={dismissPrivateAnswer}>Hide answer</button>
+                  </header>
+                  <p>{privateAnswer.text}</p>
+                </section>
+              )}
               {messageVisionNotice && (
                 <div
                   className={`message-vision-notice message-vision-notice--${messageVisionNotice.tone}`}
@@ -11080,8 +11342,8 @@ const Chat = ({
                   resolvedTools,
                   toolContinuationRenderState,
                 )}
-              {isStreaming &&
-                idx === state.conversation.length - 1 &&
+              {failureNotice && <p role="alert" className="error">{failureNotice}</p>}
+              {isStreaming && msg.id === visibleRequestOwnerRef.current?.messageId &&
                 msg.role === "ai" && <span className="spinner" />}
               {(msg.timestamp || msg.role === "ai" || msg.role === "user") && (
                 <div className="message-meta">
@@ -11161,6 +11423,23 @@ const Chat = ({
                           className="message-state-inspector"
                           ariaLabel="Show message metadata"
                         />
+                      )}
+                      {retryAttempt && (
+                        <button
+                          type="button"
+                          className="chip msg-action-chip retry"
+                          title="Retry the model reply using the saved tool results"
+                          disabled={loading}
+                          onClick={() => continueGenerating(msg, { retryFailedAttempt: retryAttempt })}
+                        >
+                          Retry reply
+                        </button>
+                      )}
+                      {msg.metadata?.tool_continuation_delivery_failed && onOpenConversation && (
+                        <button type="button" className="chip msg-action-chip" disabled={loading}
+                          onClick={() => onOpenConversation(state.sessionId)}>
+                          Check saved reply
+                        </button>
                       )}
                       {canContinueMessage(msg) && (
                         <Tooltip
@@ -11417,6 +11696,37 @@ const Chat = ({
             }}
             onKeyDown={handleComposerResizeKeyDown}
           />
+          <div className="composer-corner-actions">
+            <div className="chat-settings-menu" ref={chatSettingsMenuRef}>
+              <IconAction
+                ref={chatSettingsTriggerRef}
+                label="Chat settings"
+                tooltip="Adjust voice, camera, and chat behavior"
+                className={`chat-settings-trigger${chatSettingsOpen ? " is-open" : ""}`}
+                onClick={() => {
+                  setAttachmentMenuOpen(false);
+                  setChatSettingsOpen((prev) => !prev);
+                  setChatSettingsSection((prev) => prev || "camera");
+                }}
+                aria-expanded={chatSettingsOpen}
+                aria-controls={chatSettingsOpen ? "chat-settings-popover" : undefined}
+                aria-haspopup="dialog"
+              >
+                <TuneIcon fontSize="small" />
+              </IconAction>
+            </div>
+            <IconAction
+              className="close-entry"
+              label="Hide composer"
+              tooltip="Hover or click to hide. Your draft is kept."
+              onPointerEnter={(event) => scheduleComposerHover(event, false)}
+              onPointerLeave={cancelComposerHover}
+              onPointerDown={cancelComposerHover}
+              onClick={() => changeComposerVisibility(false)}
+            >
+              <CloseIcon fontSize="small" />
+            </IconAction>
+          </div>
           {audioRecorderStatus && (
             <div className="input-status-strip" role="status" aria-live="polite">
               <span className="input-status-dot" aria-hidden="true" />
@@ -11696,7 +12006,7 @@ const Chat = ({
                         <IconAction
                           label={attachmentCameraLabel}
                           tooltip={
-                            recording
+                            liveAudioOnly ? "GPT-Live supports audio in this trial." : recording
                               ? liveVisualMode === "camera"
                                 ? "Turn live camera off"
                                 : "Turn live camera on"
@@ -11712,7 +12022,7 @@ const Chat = ({
                           }${
                             recording && liveVisualMode === "camera" ? " is-on" : ""
                           }`}
-                          disabled={cameraBusy}
+                          disabled={cameraBusy || liveAudioOnly}
                         >
                           <PhotoCameraIcon />
                           <span>{attachmentCameraLabel}</span>
@@ -11720,7 +12030,7 @@ const Chat = ({
                         <IconAction
                           label={attachmentScreenLabel}
                           tooltip={
-                            recording
+                            liveAudioOnly ? "GPT-Live supports audio in this trial." : recording
                               ? liveVisualMode === "screen"
                                 ? "Stop sharing your screen"
                                 : "Share your screen in live voice"
@@ -11734,7 +12044,7 @@ const Chat = ({
                           }${
                             recording && liveVisualMode === "screen" ? " is-on" : ""
                           }`}
-                          disabled={screenCaptureBusy}
+                          disabled={screenCaptureBusy || liveAudioOnly}
                         >
                           <ScreenShareIcon />
                           <span>{attachmentScreenLabel}</span>
@@ -11804,63 +12114,36 @@ const Chat = ({
                   <span className="composer-action-label">Live voice</span>
                 </IconAction>
               </div>
-              <div className="composer-action-row composer-action-row-end">
-                <div className="chat-settings-menu" ref={chatSettingsMenuRef}>
-                  <IconAction
-                    ref={chatSettingsTriggerRef}
-                    label="Chat settings"
-                    tooltip="Adjust voice, camera, and chat behavior"
-                    className={`chat-settings-trigger${chatSettingsOpen ? " is-open" : ""}`}
-                    onClick={() => {
-                      setAttachmentMenuOpen(false);
-                      setChatSettingsOpen((prev) => !prev);
-                      setChatSettingsSection((prev) => prev || "camera");
-                    }}
-                    aria-expanded={chatSettingsOpen}
-                    aria-controls={chatSettingsOpen ? "chat-settings-popover" : undefined}
-                    aria-haspopup="dialog"
-                  >
-                    <TuneIcon fontSize="small" />
-                  </IconAction>
-                </div>
+              <div className="send-stack">
                 <IconAction
-                  className="close-entry"
-                  label="Hide composer"
-                  tooltip="Hide the composer. Your draft is kept."
-                  onClick={() => {
-                    setAttachmentMenuOpen(false);
-                    setChatSettingsOpen(false);
-                    setEntryOpen(false);
-                  }}
+                  label={isStreaming ? "Stop generation" : "Send message"}
+                  tooltip={sendTooltip}
+                  onClick={() => (isStreaming ? cancelGeneration() : sendMessage())}
+                  disabled={sendDisabled}
+                  className={`send-btn ${isStreaming ? "is-stopping" : ""}${
+                    sendDisabled && !isStreaming ? " is-idle-disabled" : ""
+                  }`}
                 >
-                  <CloseIcon fontSize="small" />
+                  {isStreaming ? <StopIcon /> : <SendIcon />}
+                  <span className="composer-send-label">{isStreaming ? "Stop" : "Send"}</span>
                 </IconAction>
-                <div className="send-stack">
-                  <IconAction
-                    label={isStreaming ? "Stop generation" : "Send message"}
-                    tooltip={sendTooltip}
-                    onClick={() => (isStreaming ? cancelGeneration() : sendMessage())}
-                    disabled={sendDisabled}
-                    className={`send-btn ${isStreaming ? "is-stopping" : ""}${
-                      sendDisabled && !isStreaming ? " is-idle-disabled" : ""
-                    }`}
-                  >
-                    {isStreaming ? <StopIcon /> : <SendIcon />}
-                    <span className="composer-send-label">{isStreaming ? "Stop" : "Send"}</span>
-                  </IconAction>
-                </div>
               </div>
             </div>
           </div>
         </div>
       ) : (
         <button
+          type="button"
           className="open-entry-btn"
-          onClick={() => setEntryOpen(true)}
+          onPointerEnter={(event) => scheduleComposerHover(event, true)}
+          onPointerLeave={cancelComposerHover}
+          onPointerDown={cancelComposerHover}
+          onClick={() => changeComposerVisibility(true)}
           aria-label="Open chat input"
-          title="Open chat input"
+          title="Hover or click to open the composer"
         >
-          Chat
+          <ChatBubbleOutlineRoundedIcon className="open-entry-icon" />
+          Open chat
         </button>
       )), document.body)}
       {chatSettingsPopover}

@@ -77,4 +77,33 @@ describe("continuationText", () => {
     expect(second.tool_prelude_text).toBe("");
     expect(normalizeToolContinuationPhases(second)).toHaveLength(1);
   });
+
+  it("replaces synthesized failure phases after recovery while retaining useful steps", () => {
+    const failure = "I couldn't finish the continuation from tool results.";
+    const metadata = appendToolContinuationPhase({
+      status: "complete",
+      tool_prelude_text: "I will check the saved notes.",
+      tool_continuation_text: failure,
+      tool_continuation_phases: [{ text: "Found the field notes." }, { text: failure }],
+    }, failure, "The notes describe the spring experiment.");
+
+    expect(metadata.tool_prelude_text).toBe("I will check the saved notes.");
+    expect(normalizeToolContinuationPhases(metadata).map((phase) => phase.text)).toEqual([
+      "Found the field notes.", "The notes describe the spring experiment.",
+    ]);
+    expect(metadata).not.toHaveProperty("tool_continuation_text");
+  });
+
+  it.each([
+    { status: "partial", unresolved_tool_loop: true },
+    { status: "error", error: "Provider unavailable" },
+    { status: "complete", empty_response: true },
+    { status: "complete", unresolved_tool_loop: true },
+  ])("retains the failure phase when the follow-up is still unresolved: %j", (status) => {
+    const failure = "I couldn't finish the continuation from tool results.";
+    const metadata = appendToolContinuationPhase({
+      ...status, tool_continuation_phases: [{ text: failure }],
+    }, failure, "The follow-up is still incomplete.");
+    expect(normalizeToolContinuationPhases(metadata)[0].text).toBe(failure);
+  });
 });

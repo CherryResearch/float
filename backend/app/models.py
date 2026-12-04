@@ -109,6 +109,11 @@ class ComputerActionBatch(BaseModel):
     source_model: Optional[str] = None
 
 
+class RecallReviewDecision(BaseModel):
+    id: str = Field(min_length=1, max_length=128)
+    decision: Literal["include", "omit"]
+
+
 class ChatRequest(BaseModel):
     message: str
     session_id: Optional[str] = None  # Add session tracking
@@ -123,6 +128,7 @@ class ChatRequest(BaseModel):
     attachments: List[Attachment] = Field(default_factory=list)
     vision_workflow: Optional[str] = "auto"
     use_rag: Optional[bool] = True
+    recall_review: Optional[RecallReviewDecision] = None
     use_text_rag: Optional[bool] = True
     use_vision_rag: Optional[bool] = True
     patience: Optional[int] = 1
@@ -137,6 +143,7 @@ class ChatRequest(BaseModel):
 
 class ChatResponse(BaseModel):
     message: str
+    private_memory_answer: Optional[str] = None
     thought: Optional[str] = None
     tools_used: Optional[List[Union[str, Dict[str, Any]]]] = None
     metadata: Optional[Dict[str, Any]] = None

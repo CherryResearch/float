@@ -14,6 +14,12 @@ def add_backend_to_sys_path():
         sys.path.insert(0, backend_dir)
 
 
+@pytest.fixture(autouse=True)
+def isolate_workflow_data_root(tmp_path, monkeypatch):
+    # Keep local skill writes separate even when the runner sets FLOAT_DATA_DIR.
+    monkeypatch.setenv("FLOAT_DATA_DIR", str(tmp_path / "data"))
+
+
 def test_workflow_skill_doc_routes_manage_local_override(tmp_path, monkeypatch):
     from app import workflow_profiles
 

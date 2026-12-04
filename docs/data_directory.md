@@ -14,8 +14,12 @@ Float keeps runtime artifacts in `data/` (gitignored) so local installs stay tid
 data/
   conversations/               # chat transcripts (+ *.meta.json sidecars)
   threads/                     # generated thread summaries (threads_summary.json)
+  identity/
+    soul.md                    # Float's self notes, editable by the owner
+    versions.sqlite3           # previous text, settings, author, and originating chat turn
   databases/
     memory.sqlite3             # memory store backing /memory endpoints
+    memory.sqlite3.history.key # device-local Fernet key for original wording and revisions
     reflections.sqlite3        # canonical reflection tasks and runs
     work_runs.sqlite3          # durable local Activity receipts + lifecycle states
     deployment_events.sqlite3 # content-free local software/data event ledger
@@ -41,7 +45,12 @@ Conversation history lives under `data/conversations/` (legacy `conversations/` 
 - `data/` is already gitignored - never check in user content.
 - Use project-relative paths (`Path(__file__).resolve().parents[2] / "data" / ...`) so the same layout works on Windows and Linux.
 - Documents/knowledge folder-ingest defaults to `data/files/workspace` so UI workflows stay inside the managed sandbox.
+- **Documents** opens to the **Document library**, which lists indexed documents and saved attachments. Under **Filters → Source**, choose **Notes**, **Uploads**, or **Downloads** to narrow the library by recorded origin, note kind, or managed folder. Older items with unknown origins remain under **All sources**.
+- Choose **Location → Workspace folder** to search `data/workspace/` by filename or folder on the device running Float. You and Float can put files there. To add one to the library, choose **Add → Upload file** in the library. Float’s self notes live in **Settings → Output & Prompting → Self**.
 - Named workspace profiles typically live under `data/files/workspace/<slug>/` unless the user points them somewhere else.
+- `list_dir(path='.')` starts at the configured data root. `workspace_only=true` limits it to the writable scratch folder, not the separate document-ingest folders. Use each file entry's `read_path` with `read_file`; the display `path` is relative to the selected listing scope. A synced Knowledge source label such as `Peer/workspace/note.md` does not establish a local file path. Reopen its returned source reference through `recall(query='knowledge_id:<id>')`, or use `recall(query='memory_key:<key>')` for a saved memory.
+- To find a file without reading unrelated contents, combine `list_dir`'s `name_contains` filter with `recursive=true`. Follow `next_call` to page through matching files or a large text file. A `read_file` continuation includes both line and character position so long lines do not lose their remaining text. If the model prompt shortens a result further, its `prompt_next_call` or `prompt_next_start_line`/`prompt_next_start_column` takes precedence over the original page cursor.
+- The Self file starts empty and holds up to 4,000 characters. Chats on the owner's device use up to 600 characters from its final paragraphs by default. Local-only excerpts keep the conversation on local models. Direct UTF-8 edits to `identity/soul.md` are recorded as owner edits when the file is next opened. Float can use `save_voice_note` to add an observation or revise one of its intact passages by quoting the old wording or supplying its revision. Keep the Markdown and its journal together in a private backup.
 - `data/modules/` is optional. When used, it acts as the local untracked override area for add-on package config, local skill markdown, and related module assets, while repo-shipped content lives under the tracked root `modules/` tree.
 - `data/themes/` is the local storage area for user-created or edited visual themes saved from Settings.
 - Imported nested sync copies can create deeper workspace roots beneath an existing workspace, and synced attachments may also keep custody paths like `workspace/sync/<source>/...` so source ownership stays visible after sync.
@@ -66,6 +75,10 @@ Conversation history lives under `data/conversations/` (legacy `conversations/` 
 - Legacy `models/` at the repo root is documentation-only. Keep placeholder README files there, but store actual checkpoints in `data/models/`.
 
 ## Recent Migrations
+
+Source wording revisions, retention policy, consolidation suggestions and the current scan checkpoint are separate tables in the configured memory SQLite database. The history key is generated next to that database when the first version is saved. Protect both files when making a private backup. Ordinary memory sync and export operate on the current memory rows. Older JSON stores can still edit memories. The history and consolidation views require SQLite.
+
+Wording history defaults to keeping the original submission and edits until the user deletes them. Explicit retention choices persist. Dated graph decisions store scope identifiers, source keys, revision fingerprints and any next review date in the same database. Float rebuilds the displayed observations from the current evidence. The private wording archive is never a search index.
 
 - `calendar_events/` moved to `data/databases/calendar_events/` and is created automatically.
 - Calendar, reflection, and Activity storage now resolve beneath the same `FLOAT_DATA_DIR`; `FLOAT_CALENDAR_DIR`, `FLOAT_REFLECTION_STORE`, and `FLOAT_WORK_RUN_STORE` remain explicit per-store overrides.

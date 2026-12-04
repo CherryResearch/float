@@ -21,138 +21,103 @@ def client(add_backend_to_sys_path):
     return TestClient(app)
 
 
-def test_multi_agent_task_chain_publishes_console_events(monkeypatch, client):
+@pytest.mark.parametrize("url", ["/tasks/", "/api/tasks/"])
+def test_retired_chain_rejects_new_plans_without_queueing(monkeypatch, client, url):
+    from app.tasks import celery_app
+
+    def unexpected_dispatch(*args, **kwargs):
+        pytest.fail("A retired chain reached the broker")
+
+    monkeypatch.setattr(celery_app, "send_task", unexpected_dispatch)
+    response = client.post(url, json={"steps": [{"agent": "execute_tool"}]})
+    assert response.status_code == 410
+    assert "Calendar event actions" in response.json()["detail"]
+    assert not client.app.state.agent_console_state["agents"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "app.tasks.execute_tool",
+        "app.tasks.generate_embedding_task",
+        "app.tasks.execute_etl_pipeline",
+        "app.tasks.long_running_task",
+    ],
+)
+def test_retired_worker_steps_and_explicit_retries_fail(monkeypatch, client, name):
+    from app.tasks import celery_app
+
+    def unexpected_dispatch(*args, **kwargs):
+        pytest.fail("A retired step reached the broker")
+
+    monkeypatch.setattr(celery_app, "send_task", unexpected_dispatch)
+    retried = client.post("/api/celery/retry", json={"name": name, "confirm": True})
+    assert retried.status_code == 410
+    with pytest.raises(RuntimeError, match="retired"):
+        celery_app.tasks[name].run("old argument", old=True)
+
+
+def test_retrying_retired_task_by_id_stops_before_dispatch(monkeypatch, client):
+    from app.tasks import celery_app
+
+    class Inspection:
+        def active(self):
+            return {"worker": [{"id": "old-id", "name": "app.tasks.execute_tool"}]}
+
+        def reserved(self):
+            return {}
+
+        def scheduled(self):
+            return {}
+
+    monkeypatch.setattr(celery_app.control, "inspect", lambda **kwargs: Inspection())
+    monkeypatch.setattr(
+        celery_app, "send_task", lambda *args, **kwargs: pytest.fail("dispatch")
+    )
+    response = client.post("/api/celery/tasks/old-id/retry", json={"confirm": True})
+    assert response.status_code == 410
+
+
+def test_historical_results_remain_readable_and_keep_worker_errors(monkeypatch, client):
     from app import routes
+    from celery import Celery
 
-    captured = {}
-
-    class SubmittedTask:
-        id = "task-123"
-
-    class StoredTask:
-        state = "SUCCESS"
-        result = {"ok": True}
-
-        def ready(self):
-            return True
-
-    def fake_plan_and_execute(steps):
-        captured["steps"] = steps
-        return SubmittedTask()
-
-    def fake_result(task_id):
-        captured["task_id"] = task_id
-        return StoredTask()
-
-    monkeypatch.setattr(routes.engine, "plan_and_execute", fake_plan_and_execute)
-    monkeypatch.setattr(routes.engine, "result", fake_result)
-
-    queued = client.post(
-        "/api/tasks/",
-        json={
-            "workflow": "architect_planner",
-            "handoff": {
-                "summary": "Verify the search result before responding.",
-                "recent_turn_ids": ["msg-1"],
-                "open_goals": [
-                    {
-                        "id": "goal-1",
-                        "title": "verify search result",
-                        "status": "open",
-                    }
-                ],
-            },
-            "provenance": {
-                "kind": "task_chain",
-                "parent_session_id": "sess-1",
-                "parent_message_id": "msg-1",
-                "label": "Delegated from chat",
-            },
-            "steps": [
-                {
-                    "agent": "execute_tool",
-                    "args": ["search"],
-                    "kwargs": {
-                        "session_id": "sess-1",
-                        "message_id": "msg-1",
-                        "chain_id": "chain-1",
-                    },
-                },
-                {"agent": "long_running_task"},
-            ],
-        },
-    )
-
-    assert queued.status_code == 200
-    assert queued.json() == {"task_id": "task-123"}
-    assert captured["steps"][0]["kwargs"]["session_id"] == "sess-1"
-
-    first_snapshot = client.get("/api/agents/console").json()
-    agent = next(
-        item for item in first_snapshot["agents"] if item["id"] == "task:task-123"
-    )
-    assert agent["status"] == "queued"
-    assert agent["summary"] == (
-        "Queued 2-step task chain: execute_tool -> long_running_task"
-    )
-    assert agent["workflow"]["id"] == "architect_planner"
-    assert agent["workflow"]["role"] == "architect"
-    assert agent["provenance"]["parent_session_id"] == "sess-1"
-    assert agent["handoff"]["summary"] == "Verify the search result before responding."
-    assert agent["controls"]["available"] == ["stop"]
-    assert agent["events"][0]["session_id"] == "sess-1"
-    assert agent["events"][0]["message_id"] == "msg-1"
-    assert agent["events"][0]["chain_id"] == "chain-1"
-
-    status = client.get("/api/tasks/task-123")
-
-    assert status.status_code == 200
-    assert status.json() == {"state": "SUCCESS", "result": {"ok": True}}
-    assert captured["task_id"] == "task-123"
-
-    second_snapshot = client.get("/api/agents/console").json()
-    agent = next(
-        item for item in second_snapshot["agents"] if item["id"] == "task:task-123"
-    )
-    assert agent["status"] == "complete"
-    assert agent["summary"] == "Task chain state: SUCCESS"
-    assert agent["controls"]["available"] == []
-    assert [event["status"] for event in agent["events"]] == ["queued", "success"]
+    historical = Celery(broker="memory://", backend="cache+memory://")
+    historical.backend.mark_as_done("old-success", {"ok": True})
+    historical.backend.mark_as_failure("old-failure", RuntimeError("Retired task"))
+    monkeypatch.setattr(routes, "celery_app", historical)
+    old = client.get("/api/tasks/old-success")
+    failed = client.get("/api/tasks/old-failure")
+    assert old.status_code == 200
+    assert old.json() == {"state": "SUCCESS", "result": {"ok": True}}
+    assert failed.status_code == 200
+    assert failed.json() == {"state": "FAILURE", "result": "Retired task"}
+    agents = client.app.state.agent_console_state["agents"]
+    assert agents["task:old-success"]["status"] == "complete"
+    assert agents["task:old-failure"]["status"] == "error"
 
 
 def test_agent_console_only_stops_real_delegated_tasks(monkeypatch, client):
     from app import routes
 
-    class ParentTask:
-        id = "task-upstream"
-        parent = None
-
-    class SubmittedTask:
-        id = "task-ctrl"
-        parent = ParentTask()
-
-    def fake_plan_and_execute(_steps):
-        return SubmittedTask()
-
+    # A chain that was submitted before task creation was retired.
+    client.app.state.agent_console_state["agents"]["task:task-ctrl"] = {
+        "id": "task:task-ctrl",
+        "kind": "task",
+        "status": "queued",
+        "controls": {"available": ["stop"]},
+        "provenance": {
+            "task_id": "unrelated-client-task",
+            "task_ids": ["task-ctrl", "task-upstream"],
+        },
+        "events": [],
+    }
     revoked = []
 
     async def fake_stop_task(task_id):
         revoked.append(task_id)
 
-    monkeypatch.setattr(routes.engine, "plan_and_execute", fake_plan_and_execute)
     monkeypatch.setattr(routes, "_console_stop_task", fake_stop_task)
-
-    queued = client.post(
-        "/api/tasks/",
-        json={
-            "provenance": {
-                "kind": "task_chain",
-                "task_id": "unrelated-client-task",
-            },
-            "steps": [{"agent": "long_running_task"}],
-        },
-    )
-    assert queued.status_code == 200
 
     paused = client.post("/api/agents/console/task%3Atask-ctrl/pause", json={})
     assert paused.status_code == 409
@@ -181,7 +146,7 @@ def test_agent_console_only_stops_real_delegated_tasks(monkeypatch, client):
         def ready(self):
             return False
 
-    monkeypatch.setattr(routes.engine, "result", lambda _task_id: PendingTask())
+    monkeypatch.setattr(routes.celery_app, "AsyncResult", lambda _id: PendingTask())
     assert client.get("/api/tasks/task-ctrl").status_code == 200
     snapshot = client.get("/api/agents/console").json()
     task_agent = next(

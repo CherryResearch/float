@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Dict, List
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlparse
 
 from app.utils import verify_signature
 from app.utils.http_client import http_session
@@ -48,11 +48,18 @@ def _decode_ddg_url(href: str | None) -> str:
         return ""
     if href.startswith("//"):
         href = f"https:{href}"
-    parsed = urlparse(href)
-    query = parse_qs(parsed.query)
-    target = query.get("uddg")
-    if target:
-        return unquote(target[0])
+    try:
+        parsed = urlparse(href)
+    except ValueError:
+        return href
+    host = parsed.hostname or ""
+    if parsed.path.rstrip("/") == "/l" and (
+        not host or host == "duckduckgo.com" or host.endswith(".duckduckgo.com")
+    ):
+        # parse_qs already removed the redirect's encoding layer.
+        target = parse_qs(parsed.query).get("uddg")
+        if target:
+            return target[0]
     return href
 
 
@@ -93,7 +100,7 @@ def _extract_html_results(soup: BeautifulSoup, limit: int) -> List[Dict[str, Any
         snippet = block.select_one(".result__snippet")
         if not link:
             continue
-        href = link.get("href")
+        href = _decode_ddg_url(link.get("href"))
         title = _clean_snippet(link.get_text())
         if not href or not title:
             continue

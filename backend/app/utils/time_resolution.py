@@ -294,8 +294,15 @@ def resolve_temporal_value(
     tz = ZoneInfo(resolved_timezone)
     default_dt = datetime.fromtimestamp(grounded_ts, tz=timezone.utc).astimezone(tz)
     default_dt = default_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    # dateutil accepts clock times but does not recognize noon or midnight.
+    clock_text = re.sub(
+        r"\b(noon|midnight)\b",
+        lambda match: "12:00" if match[0].lower() == "noon" else "00:00",
+        normalized_text,
+        flags=re.IGNORECASE,
+    )
     try:
-        parsed = date_parser.parse(normalized_text, default=default_dt)
+        parsed = date_parser.parse(clock_text, default=default_dt)
     except (ValueError, OverflowError) as exc:
         raise ValueError(
             "time values must be numeric unix timestamps, ISO datetimes, or natural-language dates"

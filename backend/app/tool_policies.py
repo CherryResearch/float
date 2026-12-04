@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Mapping, Optional
 
+from app.utils import user_settings
+
 WORKFLOW_DISABLED = "disabled"
 WORKFLOW_TEXT = "text"
 WORKFLOW_LIVE = "live"
@@ -189,6 +191,16 @@ def tool_allowed_in_workflow(
     return scope_allows_workflow(policy.get("workflow"), workflow)
 
 
+RECALL_TOOLS = frozenset({"recall", "search_memory_history"})
+
+
+def recall_requires_review(name: str, settings: Optional[Mapping[str, Any]]) -> bool:
+    return name in RECALL_TOOLS and (
+        bool((settings or {}).get("recall_requires_approval", False))
+        or user_settings.recall_global_review_is_explicit(settings or {})
+    )
+
+
 def tool_auto_invokable_in_workflow(
     tool_name: str,
     workflow: str,
@@ -200,7 +212,9 @@ def tool_auto_invokable_in_workflow(
     if normalized_workflow != WORKFLOW_LIVE:
         return True
     policy = effective_tool_policy(tool_name, settings)
-    if policy.get("approval") != APPROVAL_LOW:
+    if recall_requires_review(tool_name, settings) or (
+        tool_name not in RECALL_TOOLS and policy.get("approval") != APPROVAL_LOW
+    ):
         return False
     if not tool_name_safe_for_live_transport(str(tool_name or "")):
         return False
@@ -213,6 +227,12 @@ def approval_allows_auto_for_tool(
     settings: Optional[Mapping[str, Any]] = None,
 ) -> bool:
     normalized = str(approval_level or "all").strip().lower()
+    if tool_name in RECALL_TOOLS:
+        # The inherited factory level is "all". The dedicated read preference
+        # and a deliberately chosen global review-all policy both take effect.
+        return normalized in {"auto", "high", "all"} and not recall_requires_review(
+            tool_name, settings
+        )
     if normalized == "auto":
         return True
     if normalized == "high":

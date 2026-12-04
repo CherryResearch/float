@@ -102,6 +102,38 @@ def test_tool_help_defaults_are_applied():
     assert args["failed_error"] == ""
 
 
+def test_missing_memory_value_recovery_targets_the_failed_tool_schema():
+    from app.routes import _tool_recovery_hint_payload
+    from app.tools.tool_help import help_tool
+    from app.utils import generate_signature
+    from app.utils.tool_args import normalize_tool_args
+
+    original = {
+        "key": "synthetic_note",
+        "graph_nodes": [{"canonical_name": "Example", "node_type": "person"}],
+    }
+    with pytest.raises(ValueError, match="Missing required argument.*value") as error:
+        normalize_tool_args("remember", original)
+    hint = _tool_recovery_hint_payload("remember", original, str(error.value))
+
+    assert hint["recovery_tool"] == "help"
+    assert "Required arguments: key, value" in hint["recovery_message"]
+    assert "value" not in original
+    help_args = normalize_tool_args("help", hint["recovery_args"])
+    signature = generate_signature("anonymous", "help", help_args)
+    result = help_tool(user="anonymous", signature=signature, **help_args)
+    assert result["tools"][0]["name"] == "remember"
+    assert "value" in result["tools"][0]["schema"]["required"]
+
+
+def test_unknown_tool_recovery_keeps_discovery_available():
+    from app.routes import _tool_recovery_hint_payload
+
+    hint = _tool_recovery_hint_payload("not_a_float_tool", {}, "unknown tool")
+    assert hint["recovery_tool"] == "help"
+    assert "tool_name" not in hint["recovery_args"]
+
+
 def test_help_defaults_are_applied():
     from app.utils.tool_args import normalize_tool_args
 
@@ -191,9 +223,9 @@ def test_recall_accepts_search_query_alias():
 
     args = normalize_tool_args("recall", {"query": "temporary eval marker"})
 
-    assert args["key"] == "temporary eval marker"
+    assert args["query"] == "temporary eval marker"
     assert args["mode"] == "hybrid"
-    assert "query" not in args
+    assert "key" not in args and "include_images" not in args
 
 
 def test_list_dir_defaults_are_applied():
@@ -215,6 +247,101 @@ def test_read_file_defaults_are_applied():
     assert args["start_line"] == 1
     assert args["line_count"] == 200
     assert args["max_chars"] == 12000
+
+
+@pytest.mark.parametrize(
+    "tool_name, raw_args, expected",
+    [
+        (
+            "read_file",
+            {
+                "path": "workspace/note.md",
+                "start_line": None,
+                "line_count": None,
+                "max_chars": None,
+            },
+            {"start_line": 1, "line_count": 200, "max_chars": 12000},
+        ),
+        (
+            "list_dir",
+            {
+                "path": None,
+                "workspace_only": None,
+                "recursive": None,
+                "include_hidden": None,
+                "max_entries": None,
+            },
+            {
+                "path": ".",
+                "workspace_only": False,
+                "recursive": False,
+                "include_hidden": False,
+                "max_entries": 100,
+            },
+        ),
+    ],
+)
+def test_optional_null_file_args_use_signature_defaults(tool_name, raw_args, expected):
+    from app.utils.tool_args import normalize_tool_args
+
+    original = dict(raw_args)
+    normalized = normalize_tool_args(tool_name, raw_args)
+    assert {key: normalized[key] for key in expected} == expected
+    assert raw_args == original
+
+
+def test_null_defaults_preserve_required_nullable_and_explicit_skip_fields(monkeypatch):
+    from app.utils import tool_args
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "required_value": {"type": "string", "default": "not a substitute"},
+            "nullable": {"type": ["string", "null"], "default": "fallback"},
+            "default_null": {"type": "string", "default": None},
+            "unspecified": {"default": "fallback"},
+            "reflect_after_save": {"type": "boolean", "default": False},
+        },
+        "required": ["required_value"],
+    }
+    monkeypatch.setattr(tool_args, "_schema_for_tool", lambda _name: schema)
+    with pytest.raises(ValueError, match="Missing required argument.*required_value"):
+        tool_args.normalize_tool_args("remember", {"required_value": None})
+    normalized = tool_args.normalize_tool_args(
+        "remember",
+        {
+            "required_value": "provided",
+            "nullable": None,
+            "default_null": None,
+            "unspecified": None,
+            "reflect_after_save": None,
+        },
+    )
+    assert normalized == {
+        "required_value": "provided",
+        "nullable": None,
+        "default_null": None,
+        "unspecified": None,
+        "reflect_after_save": None,
+    }
+
+
+@pytest.mark.parametrize("with_required_field", [False, True])
+def test_union_type_checks_the_current_argument(monkeypatch, with_required_field):
+    from app.utils import tool_args
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "label": {"type": "string"},
+            "value": {"type": ["integer", "boolean"]},
+        },
+        "required": ["label"] if with_required_field else [],
+    }
+    monkeypatch.setattr(tool_args, "_schema_for_tool", lambda _name: schema)
+    args = {"label": "example", "value": True}
+    normalized = tool_args.normalize_tool_args("synthetic_tool", args)
+    assert normalized["value"] is True
 
 
 def test_read_file_args_are_clamped_to_schema_limits():

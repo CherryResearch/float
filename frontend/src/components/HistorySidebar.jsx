@@ -4,7 +4,13 @@ import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import SwapVertIcon from "@mui/icons-material/SwapVert";
 import CallSplitIcon from "@mui/icons-material/CallSplit";
+import ForumOutlinedIcon from "@mui/icons-material/ForumOutlined";
+import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
+import FileUploadOutlinedIcon from "@mui/icons-material/FileUploadOutlined";
+import CreateNewFolderOutlinedIcon from "@mui/icons-material/CreateNewFolderOutlined";
+import AddCommentOutlinedIcon from "@mui/icons-material/AddCommentOutlined";
 import { GlobalContext } from "../main";
+import { getSidebarWidthBounds } from "../utils/chatWindowSizing";
 import { getConversationTrimMeta } from "../utils/proxy";
 import { buildHistoryFromConversation } from "../utils/conversationHistory";
 import "../styles/Sidebar.css";
@@ -107,9 +113,6 @@ const DEFAULT_FOLDER_COLORS = [
   "#21B228",
   "#7B5CD6",
 ];
-const SIDEBAR_MIN_WIDTH = 220;
-const SIDEBAR_MAX_WIDTH = 760;
-const SIDEBAR_VIEWPORT_GUTTER = 96;
 const SIDEBAR_KEYBOARD_STEP = 20;
 const SIDEBAR_KEYBOARD_STEP_FAST = 40;
 const HISTORY_SORT_MODE_STORAGE_KEY = "historySortMode";
@@ -401,14 +404,10 @@ const HistorySidebar = ({ collapsed = false, onToggle }) => {
     return Math.min(maxWidth, Math.max(minWidth, value));
   }, []);
 
-  const getSidebarBounds = React.useCallback(() => {
-    const minWidth = SIDEBAR_MIN_WIDTH;
-    const maxWidth = Math.max(
-      minWidth,
-      Math.min(SIDEBAR_MAX_WIDTH, window.innerWidth - SIDEBAR_VIEWPORT_GUTTER),
-    );
-    return { minWidth, maxWidth };
-  }, []);
+  const getSidebarBounds = React.useCallback(
+    () => getSidebarWidthBounds("left", window.innerWidth),
+    [],
+  );
 
   const applySidebarWidth = React.useCallback(
     (width, { persist = true } = {}) => {
@@ -550,11 +549,14 @@ const HistorySidebar = ({ collapsed = false, onToggle }) => {
           }
         }
       });
-      if (detectedName && detectedName !== state.sessionName) {
-        setState((prev) => ({ ...prev, sessionName: detectedName }));
+      if (detectedName) {
+        setState((prev) => {
+          if (prev.sessionId !== state.sessionId || prev.sessionName === detectedName) return prev;
+          return { ...prev, sessionName: detectedName };
+        });
       }
     },
-    [setState, state.sessionId, state.sessionName],
+    [setState, state.sessionId],
   );
 
   const fetchConversations = React.useCallback(async () => {
@@ -2553,7 +2555,7 @@ const HistorySidebar = ({ collapsed = false, onToggle }) => {
           }${isDragging ? " is-dragging" : ""}${isDropTarget ? " is-drop-target" : ""}${
             isMenuOpen ? " menu-open" : ""
           }${isSubchatChild ? " is-subchat-child" : ""}`}
-          style={indent ? { paddingLeft: indent } : undefined}
+          style={indent ? { "--history-row-indent": `${indent}px` } : undefined}
           draggable={!apiUnavailable}
           onDragStart={(event) => handleConversationDragStart(event, conv)}
           onDragEnd={handleConversationDragEnd}
@@ -2817,7 +2819,7 @@ const HistorySidebar = ({ collapsed = false, onToggle }) => {
           className={`folder-row${collapsedNode ? " collapsed" : ""}${
             isDragOver ? " drag-over" : ""
           }${isFolderMenuOpen ? " menu-open" : ""}`}
-          style={{ paddingLeft: Math.max(depth * 14, 0) }}
+          style={{ "--history-row-indent": `${depth * 14}px` }}
           draggable={!isRoot && !apiUnavailable}
           role="button"
           tabIndex={0}
@@ -3052,24 +3054,28 @@ const HistorySidebar = ({ collapsed = false, onToggle }) => {
       <div className="sidebar-header history-header">
         <div className="history-title">
           <h2>history</h2>
-        </div>
-        <div className="history-toggle" role="group" aria-label="History view">
-          <button
-            type="button"
-            className={historyMode === HISTORY_VIEW_MODES.THREADS ? "active" : ""}
-            onClick={() => setHistoryMode(HISTORY_VIEW_MODES.THREADS)}
-            title="View conversations grouped by thread tags"
-          >
-            threads
-          </button>
-          <button
-            type="button"
-            className={historyMode === HISTORY_VIEW_MODES.FOLDERS ? "active" : ""}
-            onClick={() => setHistoryMode(HISTORY_VIEW_MODES.FOLDERS)}
-            title="View conversations grouped by folders"
-          >
-            folders
-          </button>
+          <div className="history-toggle" role="group" aria-label="History view">
+            <button
+              type="button"
+              className={historyMode === HISTORY_VIEW_MODES.THREADS ? "active" : ""}
+              aria-pressed={historyMode === HISTORY_VIEW_MODES.THREADS}
+              onClick={() => setHistoryMode(HISTORY_VIEW_MODES.THREADS)}
+              title="View conversations grouped by thread tags"
+            >
+              <ForumOutlinedIcon className="history-compact-icon" fontSize="inherit" />
+              <span className="history-control-label">threads</span>
+            </button>
+            <button
+              type="button"
+              className={historyMode === HISTORY_VIEW_MODES.FOLDERS ? "active" : ""}
+              aria-pressed={historyMode === HISTORY_VIEW_MODES.FOLDERS}
+              onClick={() => setHistoryMode(HISTORY_VIEW_MODES.FOLDERS)}
+              title="View conversations grouped by folders"
+            >
+              <FolderOutlinedIcon className="history-compact-icon" fontSize="inherit" />
+              <span className="history-control-label">folders</span>
+            </button>
+          </div>
         </div>
         <div className="history-controls">
           <div className="history-controls-left">
@@ -3085,7 +3091,7 @@ const HistorySidebar = ({ collapsed = false, onToggle }) => {
                     title={`sort mode: ${HISTORY_SORT_MODE_LABELS[sortMode] || "updated"}. click to cycle.`}
                   >
                     <SwapVertIcon className="history-btn-icon" fontSize="inherit" aria-hidden="true" />
-                    <span>{HISTORY_SORT_MODE_LABELS[sortMode] || "updated"}</span>
+                    <span className="history-control-label">{HISTORY_SORT_MODE_LABELS[sortMode] || "updated"}</span>
                   </button>
                 </div>
                 <div className="history-actions">
@@ -3103,7 +3109,8 @@ const HistorySidebar = ({ collapsed = false, onToggle }) => {
                     title="Review and import conversations or documents"
                     disabled={apiUnavailable || importBusy}
                   >
-                    {importBusy ? "importing..." : "import"}
+                    <FileUploadOutlinedIcon className="history-compact-icon" fontSize="inherit" />
+                    <span className="history-control-label">{importBusy ? "importing..." : "import"}</span>
                   </button>
                   <button
                     className="new-chat-btn history-action-btn"
@@ -3112,7 +3119,7 @@ const HistorySidebar = ({ collapsed = false, onToggle }) => {
                     disabled={apiUnavailable}
                   >
                     <CallSplitIcon className="history-btn-icon" fontSize="inherit" aria-hidden="true" />
-                    <span>fork</span>
+                    <span className="history-control-label">fork</span>
                   </button>
                   <button
                     className="new-chat-btn history-action-btn"
@@ -3120,7 +3127,8 @@ const HistorySidebar = ({ collapsed = false, onToggle }) => {
                     title="Create a new folder under the selected path"
                     disabled={apiUnavailable}
                   >
-                    new folder
+                    <CreateNewFolderOutlinedIcon className="history-compact-icon" fontSize="inherit" />
+                    <span className="history-control-label">new folder</span>
                   </button>
                 </div>
               </div>
@@ -3143,7 +3151,8 @@ const HistorySidebar = ({ collapsed = false, onToggle }) => {
               onClick={newChat}
               title="Start new chat"
             >
-              new chat
+              <AddCommentOutlinedIcon className="history-compact-icon" fontSize="inherit" />
+              <span className="history-control-label">new chat</span>
             </button>
           </div>
         </div>

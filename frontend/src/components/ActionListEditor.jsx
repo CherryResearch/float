@@ -258,11 +258,6 @@ const ActionListEditor = ({
     updateActions(next);
   };
 
-  const toggleExpanded = (id) => {
-    if (!id) return;
-    setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
-
   const updateActionField = (idx, patch) => {
     const next = [...normalizedActions];
     next[idx] = ensureActionId({ ...next[idx], ...patch });
@@ -329,7 +324,7 @@ const ActionListEditor = ({
                     type="button"
                     className="actions-editor-expand"
                     aria-expanded={isExpanded}
-                    onClick={() => toggleExpanded(id)}
+                    onClick={() => setExpanded((prev) => ({ ...prev, [id]: !isExpanded }))}
                     disabled={disabled}
                   >
                     {isExpanded ? "▾" : "▸"}
@@ -380,6 +375,7 @@ const ActionListEditor = ({
                         <div className="actions-editor-field">
                           <span>Args</span>
                           <ToolArgsForm
+                            disabled={disabled}
                             schema={toolSpecByName.get(safeString(action.name).trim())?.parameters}
                             ui={toolSpecByName.get(safeString(action.name).trim())?.metadata?.ui}
                             value={

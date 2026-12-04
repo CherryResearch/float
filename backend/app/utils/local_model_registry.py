@@ -27,11 +27,9 @@ _MODEL_TYPE_ALIASES = {
 }
 
 
-def normalize_model_type(value: Optional[str]) -> str:
+def normalize_model_type(value: Optional[str], *, default: str = "other") -> str:
     raw = (value or "").strip().lower()
-    if not raw:
-        return "other"
-    return _MODEL_TYPE_ALIASES.get(raw, raw if raw in _ALLOWED_MODEL_TYPES else "other")
+    return _MODEL_TYPE_ALIASES.get(raw, raw if raw in _ALLOWED_MODEL_TYPES else default)
 
 
 def _coerce_path(path_value: Any) -> Optional[Path]:
@@ -91,9 +89,9 @@ def _normalize_entry(raw: Any) -> Optional[Dict[str, Any]]:
         alias = _sanitize_alias(path_obj.stem if path_obj.is_file() else path_obj.name)
     if not alias:
         return None
-    model_type = normalize_model_type(raw.get("model_type"))
-    if model_type == "other":
-        model_type = infer_model_type(alias, path_obj)
+    model_type = normalize_model_type(
+        raw.get("model_type"), default=""
+    ) or infer_model_type(alias, path_obj)
     exists = path_obj.exists()
     source_type = "file" if exists and path_obj.is_file() else "directory"
     if not exists:
@@ -142,9 +140,9 @@ def upsert_local_model_entry(
         )
     if not alias_value:
         raise ValueError("alias is required")
-    normalized_type = normalize_model_type(model_type)
-    if normalized_type == "other":
-        normalized_type = infer_model_type(alias_value, path_obj)
+    normalized_type = normalize_model_type(model_type, default="") or infer_model_type(
+        alias_value, path_obj
+    )
     source_type = "file" if path_obj.is_file() else "directory"
     now = time.time()
     next_entry = {

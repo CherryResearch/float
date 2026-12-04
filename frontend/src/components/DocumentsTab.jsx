@@ -6,6 +6,7 @@ import CsvTableEditor from "./CsvTableEditor";
 import CsvTablePreview from "./CsvTablePreview";
 import MarkdownPreview from "./MarkdownPreview";
 import MediaViewer from "./MediaViewer";
+import useWorkspaceFiles from "../hooks/useWorkspaceFiles";
 import { ControlField, DisclosurePanel } from "./ui/UiControls";
 import { TABULAR_DOC_EXTENSIONS } from "../utils/csvPreview";
 import {
@@ -30,6 +31,9 @@ const DOC_RETRIEVAL_OPTIONS = [
   ["text", "Text"],
 ];
 const DOC_LAYOUT_OPTIONS = [["folders", "Folders"], ["list", "List"]];
+const DOC_SOURCES = [
+  ["library", "All sources"], ["note", "Notes"], ["upload", "Uploads"], ["download", "Downloads"],
+];
 const DOC_SORT_OPTIONS = [
   ["id:asc", "ID, ascending"],
   ["id:desc", "ID, descending"],
@@ -285,6 +289,16 @@ const getDocFolderPath = (meta) => {
   return parts.slice(0, -1).join("/");
 };
 
+function documentOrigin(meta) {
+  const origin = String(meta?.origin || "").trim().toLowerCase();
+  if (origin) return origin === "quick_note" ? "note" : origin;
+  // Older managed files can carry their acquisition folder instead of an origin.
+  const folder = normalizePath(meta?.relative_path).split("/")[0].toLowerCase();
+  if (folder === "downloaded") return "download";
+  if (folder === "uploads") return "upload";
+  return meta?.kind === "note" ? "note" : "";
+}
+
 const getDocBaseName = (meta) => {
   const rel = getDocRelativePath(meta);
   if (rel) {
@@ -308,7 +322,7 @@ const getSafeUiUrl = (value) => {
 };
 
 const getDocOpenUrl = (doc) => {
-  if (!doc || typeof doc !== "object") return "";
+  if (!doc || typeof doc !== "object" || doc.workspacePath) return "";
   const meta = doc.meta && typeof doc.meta === "object" ? doc.meta : {};
   const directUrl = getSafeUiUrl(meta.url);
   if (directUrl) return directUrl;
@@ -344,7 +358,7 @@ const getDocPreviewKind = (doc) => {
   return "other";
 };
 
-const getDocExtension = (doc) => {
+const getDocExtension = (doc, allowedExtensions) => {
   if (!doc || typeof doc !== "object") return "";
   const meta = doc.meta && typeof doc.meta === "object" ? doc.meta : {};
   const candidates = [
@@ -357,7 +371,7 @@ const getDocExtension = (doc) => {
   ];
   for (const candidate of candidates) {
     const extension = getDocumentExtension(candidate);
-    if (extension) return extension;
+    if (extension && (!allowedExtensions || allowedExtensions.has(extension))) return extension;
   }
   return "";
 };
@@ -370,21 +384,12 @@ const isMarkdownDoc = (doc) => {
   return MARKDOWN_DOC_EXTENSIONS.has(extension) || (!extension && kind === "markdown");
 };
 
-const isTabularDoc = (doc) => {
-  if (!doc || typeof doc !== "object") return false;
-  const meta = doc.meta && typeof doc.meta === "object" ? doc.meta : {};
-  const candidates = [
-    getDocOpenUrl(doc),
-    meta.relative_path,
-    meta.source,
-    doc.baseName,
-    meta.filename,
-    meta.title,
-  ];
-  return candidates.some((candidate) => TABULAR_DOC_EXTENSIONS.has(getDocumentExtension(candidate)));
-};
+const tabularExtension = (doc) => getDocExtension(doc, TABULAR_DOC_EXTENSIONS);
 
 const describeDocEditingProfile = (doc) => {
+  if (doc?.workspacePath) {
+    return { editable: false, formatLabel: "Workspace file", helperText: "" };
+  }
   if (!doc || typeof doc !== "object") {
     return {
       editable: false,
@@ -413,7 +418,7 @@ const describeDocEditingProfile = (doc) => {
         : "Inline editing is enabled for plain text content.",
     };
   }
-  if (isTabularDoc(doc)) {
+  if (tabularExtension(doc)) {
     return {
       editable: true,
       formatLabel: "Tabular document",
@@ -530,6 +535,9 @@ const DocumentsTab = ({ focusId = null }) => {
   const [docs, setDocs] = useState([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMode, setSearchMode] = useState(DOC_SEARCH_MODES.CATALOG);
+  const [documentView, setDocumentView] = useState("library");
+  const inWorkspace = documentView === "workspace";
+  const workspace = useWorkspaceFiles(inWorkspace, searchQuery.trim());
   const [sortBy, setSortBy] = useState("id");
   const [sortDir, setSortDir] = useState("asc");
   const [docViewMode, setDocViewMode] = useState("folders");
@@ -638,10 +646,13 @@ const DocumentsTab = ({ focusId = null }) => {
   const [activeDoc, setActiveDoc] = useState(null);
   const [activeDocMode, setActiveDocMode] = useState("view");
   const [activeDocBody, setActiveDocBody] = useState("");
+  const [activeDocDraft, setActiveDocDraft] = useState(null);
+  const editorBody = activeDocDraft ?? activeDocBody;
   const [activeDocEditorSurface, setActiveDocEditorSurface] = useState("text");
   const [activeDocLoading, setActiveDocLoading] = useState(false);
   const [activeDocSaving, setActiveDocSaving] = useState(false);
   const [activeDocError, setActiveDocError] = useState("");
+  const docRequest = useRef(0);
   const docsInfoButtonRef = useRef(null);
   const docsInfoPanelRef = useRef(null);
   const addMenuRef = useRef(null);
@@ -699,7 +710,7 @@ const DocumentsTab = ({ focusId = null }) => {
       setAttachmentsLoaded(true);
     } catch (err) {
       console.error("load attachments failed", err);
-      setAttachmentsError("Failed to load uploads");
+      setAttachmentsError("Failed to load files");
     } finally {
       setAttachmentsLoading(false);
     }
@@ -715,22 +726,29 @@ const DocumentsTab = ({ focusId = null }) => {
 
   const loadDocBody = useCallback(async (doc, mode = "view") => {
     if (!doc?.id) return;
+    const request = ++docRequest.current;
     const profile = describeDocEditingProfile(doc);
     const nextMode = mode === "edit" && profile.editable ? "edit" : "view";
     setActiveDoc(doc);
     setActiveDocMode(nextMode);
-    setActiveDocEditorSurface(nextMode === "edit" && isTabularDoc(doc) ? "table" : "text");
+    setActiveDocEditorSurface(nextMode === "edit" && tabularExtension(doc) ? "table" : "text");
     setActiveDocError(mode === "edit" && !profile.editable ? profile.helperText : "");
     setActiveDocLoading(true);
+    setActiveDocDraft(null);
+    setActiveDocBody("");
     try {
-      const res = await axios.get(`/api/knowledge/${encodeURIComponent(String(doc.id))}`);
-      const text = String(res.data?.documents?.[0] || "");
-      setActiveDocBody(text);
-    } catch {
-      setActiveDocBody("");
-      setActiveDocError("Failed to load document content.");
+      const res = doc.workspacePath
+        ? await axios.get("/api/documents/workspace", { params: { path: doc.workspacePath } })
+        : await axios.get(`/api/knowledge/${encodeURIComponent(String(doc.id))}`);
+      if (request !== docRequest.current) return;
+      setActiveDocBody(String((doc.workspacePath ? res.data?.text : res.data?.documents?.[0]) || ""));
+      if (doc.workspacePath && res.data?.truncated) setActiveDoc({ ...doc, truncated: true });
+    } catch (err) {
+      if (request !== docRequest.current) return;
+      const detail = err.response?.data?.detail;
+      setActiveDocError(typeof detail === "string" ? detail : "Failed to load document content.");
     } finally {
-      setActiveDocLoading(false);
+      if (request === docRequest.current) setActiveDocLoading(false);
     }
   }, []);
 
@@ -818,6 +836,7 @@ const DocumentsTab = ({ focusId = null }) => {
 
   useEffect(() => {
     if (!focusId) return;
+    setDocumentView("library");
     setSearchMode(DOC_SEARCH_MODES.CATALOG);
     setSearchQuery(String(focusId));
   }, [focusId]);
@@ -860,6 +879,7 @@ const DocumentsTab = ({ focusId = null }) => {
         headers: { "Content-Type": "multipart/form-data" },
       });
       setUploadStatus("ingested");
+      setDocumentView((previous) => previous === "library" ? previous : "upload");
       await loadDocs();
       setActionStatus("File ingested into knowledge.");
       clearUploadState();
@@ -883,8 +903,10 @@ const DocumentsTab = ({ focusId = null }) => {
         text: body,
         source: textSource.trim() || undefined,
         kind: textKind.trim() || undefined,
+        metadata: { origin: "quick_note" },
       });
       setTextStatus("saved");
+      setDocumentView((previous) => previous === "library" ? previous : "note");
       setTextBody("");
       setTextSource("");
       await loadDocs();
@@ -1084,7 +1106,7 @@ const DocumentsTab = ({ focusId = null }) => {
       const path = typeof payload.path === "string" ? payload.path : "";
       const opened =
         payload.opened === true || openSystemUri(String(payload.open_uri || ""));
-      setActionStatus(opened ? "Opened uploads location." : `Location: ${path}`);
+      setActionStatus(opened ? "Opened file location." : `Location: ${path}`);
     } catch (err) {
       const detail = err?.response?.data?.detail;
       setActionStatus(
@@ -1495,6 +1517,7 @@ const DocumentsTab = ({ focusId = null }) => {
       if (extensions.length) payload.extensions = extensions;
       const res = await axios.post("/api/knowledge/ingest-folder", payload);
       setIngestResult(res.data || null);
+      setDocumentView("library");
       await loadDocs();
       setActionStatus("Folder ingest completed.");
       setActiveActionModal(null);
@@ -1511,7 +1534,7 @@ const DocumentsTab = ({ focusId = null }) => {
   }, [ingestExtensions, ingestFolderPath, ingestLimit, ingestRecursive, loadDocs]);
 
   const filteredDocs = useMemo(() => {
-    let rows = docs.map((d) => {
+    let rows = inWorkspace ? workspace?.docs || [] : docs.map((d) => {
       const meta = d?.meta && typeof d.meta === "object" ? d.meta : {};
       const folderPath = getDocFolderPath(meta);
       const baseName = getDocBaseName(meta);
@@ -1524,6 +1547,9 @@ const DocumentsTab = ({ focusId = null }) => {
         ...sourceInfo,
       };
     });
+    if (!inWorkspace && documentView !== "library") {
+      rows = rows.filter((d) => documentOrigin(d.meta) === documentView);
+    }
     if (!showMemoryItems) rows = rows.filter((d) => !d.isMemory);
     if (!showExternalItems) rows = rows.filter((d) => !d.isExternal);
     if (!showDerivedItems) rows = rows.filter((d) => !d.isDerived);
@@ -1562,6 +1588,9 @@ const DocumentsTab = ({ focusId = null }) => {
     return rows;
   }, [
     docs,
+    inWorkspace,
+    workspace,
+    documentView,
     searchMode,
     searchQuery,
     showArchived,
@@ -1574,13 +1603,13 @@ const DocumentsTab = ({ focusId = null }) => {
 
   useEffect(() => {
     const focusKey = String(focusId || "").trim();
-    if (!focusKey || !filteredDocs.length) return;
+    if (documentView !== "library" || !focusKey || !filteredDocs.length) return;
     const matchedDoc = resolveFocusedDoc(filteredDocs, focusKey);
     if (!matchedDoc?.id) return;
     if (focusedDocRef.current === `${focusKey}:${matchedDoc.id}`) return;
     focusedDocRef.current = `${focusKey}:${matchedDoc.id}`;
     loadDocBody(matchedDoc, "view");
-  }, [filteredDocs, focusId, loadDocBody]);
+  }, [documentView, filteredDocs, focusId, loadDocBody]);
 
   const hiddenCounts = useMemo(() => {
     let memory = 0;
@@ -1660,7 +1689,9 @@ const DocumentsTab = ({ focusId = null }) => {
 
   const closeDocInspector = useCallback(() => {
     if (activeDocSaving) return;
+    docRequest.current += 1;
     setActiveDoc(null);
+    setActiveDocDraft(null);
     setActiveDocBody("");
     setActiveDocError("");
     setActiveDocMode("view");
@@ -1683,6 +1714,7 @@ const DocumentsTab = ({ focusId = null }) => {
 
   const saveActiveDoc = useCallback(async () => {
     if (!activeDoc?.id) return;
+    const request = docRequest.current;
     const profile = describeDocEditingProfile(activeDoc);
     if (!profile.editable) {
       setActiveDocMode("view");
@@ -1693,16 +1725,19 @@ const DocumentsTab = ({ focusId = null }) => {
     setActiveDocError("");
     try {
       await axios.put(`/api/knowledge/${encodeURIComponent(String(activeDoc.id))}`, {
-        text: activeDocBody,
+        text: editorBody,
       });
       await loadDocs();
+      if (request !== docRequest.current) return;
+      setActiveDocBody(editorBody);
+      setActiveDocDraft(null);
       setActiveDocMode("view");
     } catch {
-      setActiveDocError("Save failed. Check backend logs.");
+      if (request === docRequest.current) setActiveDocError("Save failed. Check backend logs.");
     } finally {
       setActiveDocSaving(false);
     }
-  }, [activeDoc, activeDocBody, loadDocs]);
+  }, [activeDoc, editorBody, loadDocs]);
 
   const deleteDoc = useCallback(
     async (doc) => {
@@ -1720,13 +1755,13 @@ const DocumentsTab = ({ focusId = null }) => {
   );
 
   const sortedAttachments = useMemo(() => {
-    return [...attachments].sort((a, b) => {
+    return attachments.filter((a) => documentView === "library" || documentOrigin(a) === documentView).sort((a, b) => {
       const aTime = a.uploaded_at ? new Date(a.uploaded_at).getTime() : 0;
       const bTime = b.uploaded_at ? new Date(b.uploaded_at).getTime() : 0;
       if (aTime !== bTime) return bTime - aTime;
       return (b.size || 0) - (a.size || 0);
     });
-  }, [attachments]);
+  }, [attachments, documentView]);
 
   const attachmentFolders = useMemo(() => {
     const seen = new Set();
@@ -1785,7 +1820,7 @@ const DocumentsTab = ({ focusId = null }) => {
   }, [attachmentFolders, getAttachmentFolderFor, sortedAttachments]);
 
   const searchedAttachments = useMemo(() => {
-    const term = attachmentQuery.trim().toLowerCase();
+    const term = (documentView === "library" ? attachmentQuery : searchQuery).trim().toLowerCase();
     if (!term) return sortedAttachments;
     return sortedAttachments.filter((att) => {
       const name = (att.filename || "").toLowerCase();
@@ -1805,7 +1840,7 @@ const DocumentsTab = ({ focusId = null }) => {
         || folder.includes(term)
       );
     });
-  }, [sortedAttachments, attachmentQuery]);
+  }, [sortedAttachments, attachmentQuery, documentView, searchQuery]);
 
   const filteredAttachments = useMemo(() => {
     if (activeAttachmentFolder === ATTACHMENT_FOLDER_ALL) return searchedAttachments;
@@ -1845,7 +1880,10 @@ const DocumentsTab = ({ focusId = null }) => {
     ? formatTimestamp(ragStatus.last_modified)
     : null;
   const docsSummaryTooltip = useMemo(() => {
-    const lines = ["Filesystem root: data/files", "Default folder: workspace"];
+    const lines = [
+      "The library contains indexed documents and saved attachments.",
+      "Folder imports start in data/files/workspace.",
+    ];
     if (hiddenCounts.memory > 0 && !showMemoryItems) {
       lines.push(`Hidden memory items: ${hiddenCounts.memory}`);
     }
@@ -1894,8 +1932,10 @@ const DocumentsTab = ({ focusId = null }) => {
   ]);
   const activeDocOpenUrl = useMemo(() => getDocOpenUrl(activeDoc), [activeDoc]);
   const activeDocPreviewKind = useMemo(() => getDocPreviewKind(activeDoc), [activeDoc]);
-  const activeDocIsTabular = useMemo(() => isTabularDoc(activeDoc), [activeDoc]);
-  const activeDocIsMarkdown = useMemo(() => isMarkdownDoc(activeDoc), [activeDoc]);
+  const activeTabularExtension = activeDoc?.workspacePath ? "" : tabularExtension(activeDoc);
+  const activeDocIsTabular = Boolean(activeTabularExtension);
+  const tableDelimiter = ["tsv", "tab"].includes(activeTabularExtension) ? "\t" : undefined;
+  const activeDocIsMarkdown = useMemo(() => !activeDoc?.workspacePath && isMarkdownDoc(activeDoc), [activeDoc]);
   const activeDocProfile = useMemo(() => describeDocEditingProfile(activeDoc), [activeDoc]);
   const canPreviewActiveDoc =
     Boolean(activeDocOpenUrl) && activeDocPreviewKind !== "other";
@@ -2083,18 +2123,27 @@ const DocumentsTab = ({ focusId = null }) => {
     { label: "External paths", checked: showExternalItems, onChange: setShowExternalItems },
     { label: "Generated captions", checked: showDerivedItems, onChange: setShowDerivedItems },
   ];
+  const changeDocumentView = (view) => {
+    setDocumentView(view);
+    if (view === "workspace") setSearchQuery((query) => query.slice(0, 256));
+    setSearchMode(DOC_SEARCH_MODES.CATALOG);
+    closeDocInspector();
+    setActiveAttachmentFolder(ATTACHMENT_FOLDER_ALL);
+  };
   const sortValue = `${sortBy}:${sortDir}`;
   const filterSummary = [
+    documentView !== "library" && DOC_SOURCES.find(([value]) => value === documentView)?.[1],
     DOC_SEARCH_OPTIONS.find(([value]) => value === searchMode)?.[1],
     searchMode === DOC_SEARCH_MODES.SEMANTIC
       ? DOC_RETRIEVAL_OPTIONS.find(([value]) => value === semanticMode)?.[1]
       : null,
     DOC_LAYOUT_OPTIONS.find(([value]) => value === docViewMode)?.[1],
     DOC_SORT_OPTIONS.find(([value]) => value === sortValue)?.[1],
-    ...sourceFilters.filter((filter) => filter.checked).map((filter) => filter.label),
+    ...sourceFilters.filter((filter) => !inWorkspace && filter.checked).map((filter) => filter.label),
   ].filter(Boolean).join(" · ");
   const filterFields = [
-    { label: "Search method", value: searchMode, onChange: setSearchMode, options: DOC_SEARCH_OPTIONS },
+    ...(!inWorkspace ? [{ label: "Source", value: documentView, onChange: changeDocumentView, options: DOC_SOURCES, disabled: activeDocSaving }] : []),
+    ...(documentView === "library" ? [{ label: "Search method", value: searchMode, onChange: setSearchMode, options: DOC_SEARCH_OPTIONS }] : []),
     ...(searchMode === DOC_SEARCH_MODES.SEMANTIC ? [{
       label: "Search content", value: semanticMode, onChange: setSemanticMode, options: DOC_RETRIEVAL_OPTIONS,
     }] : []),
@@ -2113,17 +2162,25 @@ const DocumentsTab = ({ focusId = null }) => {
     <div className="documents-tab">
       <section className="documents-toolbar" aria-label="Document controls">
         <div className="documents-toolbar-main">
+          <ControlField label="Location">
+            <select value={inWorkspace ? "workspace" : "library"} disabled={activeDocSaving}
+              onChange={(event) => changeDocumentView(event.target.value)}>
+              <option value="library">Document library</option>
+              <option value="workspace">Workspace folder</option>
+            </select>
+          </ControlField>
           <ControlField label="Search documents" className="documents-search-field">
             <input
               type="search"
-              placeholder={searchMode === DOC_SEARCH_MODES.SEMANTIC
+              maxLength={inWorkspace ? 256 : undefined}
+              placeholder={inWorkspace ? "Search by filename or folder" : searchMode === DOC_SEARCH_MODES.SEMANTIC
                 ? "Describe text or an image to find"
                 : "Search by title, ID, source, or folder"}
               value={searchQuery}
               onChange={(event) => setSearchQuery(event.target.value)}
             />
           </ControlField>
-          <div ref={addMenuRef} className="documents-add-menu">
+          {!inWorkspace && <div ref={addMenuRef} className="documents-add-menu">
             <DisclosurePanel title="Add" open={addMenuOpen} onToggle={setAddMenuOpen}>
               {DOC_ADD_ACTIONS.map((action) => (
                 <button
@@ -2139,19 +2196,19 @@ const DocumentsTab = ({ focusId = null }) => {
                 </button>
               ))}
             </DisclosurePanel>
-          </div>
+          </div>}
         </div>
         <DisclosurePanel title="Filters" summary={filterSummary} className="documents-filters">
           <div className="documents-filter-grid">
             {filterFields.map((field) => (
               <ControlField key={field.label} label={field.label}>
-                <select value={field.value} onChange={(event) => field.onChange(event.target.value)}>
+                <select value={field.value} disabled={field.disabled} onChange={(event) => field.onChange(event.target.value)}>
                   {field.options.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                 </select>
               </ControlField>
             ))}
           </div>
-          <fieldset className="documents-source-filters">
+          {!inWorkspace && <fieldset className="documents-source-filters">
             <legend>Also show</legend>
             {sourceFilters.map((filter) => (
               <ControlField key={filter.label} label={filter.label}>
@@ -2162,11 +2219,11 @@ const DocumentsTab = ({ focusId = null }) => {
                 />
               </ControlField>
             ))}
-          </fieldset>
+          </fieldset>}
         </DisclosurePanel>
       </section>
 
-      <section className="docs-summary">
+      {!inWorkspace && <section className="docs-summary">
         <div className="docs-summary-head">
           <p title={docsSummaryTooltip}>{docCountLabel}</p>
           <button
@@ -2204,8 +2261,8 @@ const DocumentsTab = ({ focusId = null }) => {
             </p>
           </div>
         ) : null}
-      </section>
-
+      </section>}
+      {inWorkspace && workspace?.truncated && <p className="status-note">Showing 100 files. Narrow the search to find more.</p>}
       {actionStatus ? <p className="status-note">{actionStatus}</p> : null}
 
       {searchMode === DOC_SEARCH_MODES.SEMANTIC && (
@@ -2374,6 +2431,8 @@ const DocumentsTab = ({ focusId = null }) => {
                     type="button"
                     className="ghost"
                     onClick={() => {
+                      setActiveDocDraft(null);
+                      setActiveDocError("");
                       setActiveDocMode("view");
                       setActiveDocEditorSurface("text");
                     }}
@@ -2400,16 +2459,19 @@ const DocumentsTab = ({ focusId = null }) => {
           ) : activeDocMode === "edit" ? (
             activeDocIsTabular && activeDocEditorSurface === "table" ? (
               <CsvTableEditor
-                text={activeDocBody}
-                onChange={setActiveDocBody}
+                key={activeDoc.id}
+                text={editorBody}
+                delimiter={tableDelimiter}
+                onChange={setActiveDocDraft}
                 disabled={activeDocSaving}
               />
             ) : (
               <textarea
                 className="doc-inspector-editor"
                 rows={10}
-                value={activeDocBody}
-                onChange={(event) => setActiveDocBody(event.target.value)}
+                value={editorBody}
+                onChange={(event) => setActiveDocDraft(event.target.value)}
+                disabled={activeDocSaving}
               />
             )
           ) : (
@@ -2425,19 +2487,20 @@ const DocumentsTab = ({ focusId = null }) => {
               ) : null}
               {activeDocBody ? (
                 activeDocIsTabular ? (
-                  <CsvTablePreview text={activeDocBody} />
+                  <CsvTablePreview text={activeDocBody} delimiter={tableDelimiter} />
                 ) : activeDocIsMarkdown ? (
                   <MarkdownPreview text={activeDocBody} />
                 ) : (
                   <pre className="doc-inspector-body">{activeDocBody}</pre>
                 )
-              ) : (
+              ) : !activeDocError && (
                 <div className="status-note">
                   {canPreviewActiveDoc
                     ? "Preview available above. Text body is empty."
                     : "(empty document)"}
                 </div>
               )}
+              {activeDoc.truncated && <p className="status-note">Preview limited to the first 16 KiB.</p>}
             </>
           )}
         </section>
@@ -2496,34 +2559,35 @@ const DocumentsTab = ({ focusId = null }) => {
                         open location
                       </button>
                     ) : null}
-                    <button type="button" onClick={() => deleteDoc(d)} title="Delete document">
+                    {!d.workspacePath && <button type="button" onClick={() => deleteDoc(d)} title="Delete document">
                       delete
-                    </button>
+                    </button>}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
         )
-      ) : (
+      ) : inWorkspace && !workspace ? <p role="status">Loading workspace files…</p>
+        : inWorkspace && workspace.error ? <p role="alert">{workspace.error}</p> : (
         <div className="status-note">No documents match this view.</div>
       )}
 
-      <section className="attachments-panel">
+      {!inWorkspace && documentView !== "note" && <section className="attachments-panel">
         <div className="attachments-header">
           <h3>files</h3>
           <div className="attachments-controls">
-            <input
+            {documentView === "library" && <input
               type="search"
-              placeholder="Search uploads"
+              placeholder="Search files"
               value={attachmentQuery}
               onChange={(event) => setAttachmentQuery(event.target.value)}
-            />
+            />}
             <button
               type="button"
               onClick={loadAttachments}
               disabled={attachmentsLoading}
-              title="Reload uploads list"
+              title="Reload files"
             >
               {attachmentsLoading ? "refreshing..." : "refresh"}
             </button>
@@ -2581,7 +2645,7 @@ const DocumentsTab = ({ focusId = null }) => {
             <button
               type="button"
               onClick={createAttachmentFolder}
-              title="Create a folder for grouping uploads"
+              title="Create a folder for grouping files"
             >
               add folder
             </button>
@@ -2617,7 +2681,7 @@ const DocumentsTab = ({ focusId = null }) => {
                     onDrop={(event) => handleFolderDrop(event, folderName)}
                     title={
                       isSpecial
-                        ? `Show ${label} uploads`
+                        ? `Show ${label} files`
                         : "Drop images here to assign folder. Drag folder chips to reorder."
                     }
                   >
@@ -2954,14 +3018,15 @@ const DocumentsTab = ({ focusId = null }) => {
           </div>
         ) : !attachmentsLoading ? (
           <div className="attachments-empty">
-            {attachmentQuery.trim() || activeAttachmentFolder !== ATTACHMENT_FOLDER_ALL
-              ? "No uploads match this view."
-              : "No uploads yet."}
+            {documentView !== "library" ? "No files match this source."
+              : attachmentQuery.trim() || activeAttachmentFolder !== ATTACHMENT_FOLDER_ALL
+                ? "No files match this view."
+                : "No files yet."}
           </div>
         ) : (
-          <div className="attachments-loading">Loading uploads...</div>
+          <div className="attachments-loading">Loading files...</div>
         )}
-      </section>
+      </section>}
 
       {activeActionModal && (
         <div className="history-modal-overlay documents-modal-overlay" onClick={closeActionModal}>
@@ -3023,9 +3088,9 @@ const DocumentsTab = ({ focusId = null }) => {
                 open location
               </button>
             ) : null}
-            <button type="button" onClick={() => deleteDoc(doc)} title="Delete document">
+            {!doc.workspacePath && <button type="button" onClick={() => deleteDoc(doc)} title="Delete document">
               delete
-            </button>
+            </button>}
           </div>
         </div>
       </div>
@@ -3048,7 +3113,7 @@ const DocumentsTab = ({ focusId = null }) => {
     const hasDocuments = node.documents.length > 0;
     const hasChildren = childList.length > 0;
     if (isRoot && !hasDocuments && !hasChildren) return null;
-    const label = isRoot ? "Workspace root" : node.name;
+    const label = isRoot ? "Top level" : node.name;
     const count = isRoot ? node.documents.length : node.totalCount || node.documents.length;
     const shouldRenderRow = !isRoot || hasDocuments;
     const shouldShowChildren = !collapsed || !shouldRenderRow;

@@ -12,6 +12,7 @@ from .computer_service import (
     set_computer_service,
 )
 from .langextract_service import LangExtractService
+from .live.session import LiveSessionService
 from .livekit_service import LiveKitService
 from .reflection_service import ReflectionService, build_reflection_service
 from .stt_service import STTService
@@ -30,6 +31,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover
 __all__ = [
     "LLMService",
     "LiveKitService",
+    "LiveSessionService",
     "LangExtractService",
     "ActionHistoryService",
     "BackgroundAutonomyService",

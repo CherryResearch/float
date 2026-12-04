@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from app.utils import user_settings
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 _LOOPBACK_ALIASES = {"localhost", "testclient"}
 _TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
@@ -144,6 +144,42 @@ def classify_host(host: str) -> str:
     if parsed.is_private or parsed.is_link_local:
         return "lan"
     return "public"
+
+
+def is_local_control_request(request: Request) -> bool:
+    return (
+        is_trusted_frontend_proxy(request)
+        or classify_host(client_host(request)) == "loopback"
+    )
+
+
+def require_local_control(request: Request) -> None:
+    if not is_local_control_request(request):
+        raise HTTPException(
+            status_code=403,
+            detail="This device control is available only through Float's local frontend.",
+        )
+
+
+def is_owner_local_request(request: Request) -> bool:
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        return False
+    if request.headers.get("x-float-frontend-proxy") == "1":
+        peer = request.headers.get("x-float-frontend-client", "")
+        if peer.startswith("::ffff:"):
+            peer = peer[7:]
+        return is_trusted_frontend_proxy(request) and classify_host(peer) == "loopback"
+    return classify_host(client_host(request)) == "loopback"
+
+
+is_private_memory_request = is_owner_local_request
+
+
+def require_private_memory(request: Request) -> None:
+    if not is_private_memory_request(request):
+        raise HTTPException(
+            403, "Open Memory on this device to review private memory data."
+        )
 
 
 def device_access_rejection_detail(request: Optional[Request]) -> Optional[str]:

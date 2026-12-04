@@ -10,12 +10,15 @@ Access is sandboxed:
 - list_dir: any directory under the data directory
 - write_file: only paths under data/workspace
 """
+
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Dict, List
 
 from app import config as app_config
+from app.services.soul_store import DIRECTORY as VOICE_DIRECTORY
 from app.utils import verify_signature
 
 
@@ -61,7 +64,11 @@ def _resolve_rooted_path(path: str, root: Path) -> Path:
     try:
         resolved.relative_to(root)
     except Exception:
-        raise PermissionError(f"Path is outside allowed root: {root}")
+        raise PermissionError(
+            f"Path is outside allowed root: {root}. "
+            "Use list_dir with path='.' to discover allowed paths; "
+            "'/' is the filesystem root, not Float's data root."
+        )
     return resolved
 
 
@@ -79,6 +86,14 @@ def _get_data_dirs() -> tuple[Path, Path]:
     return raw_data_dir, workspace_dir
 
 
+def scratch_workspace() -> Path:
+    """Return the same workspace used by write_file, confined to the data root."""
+    data_dir, workspace = _get_data_dirs()
+    if workspace != data_dir / "workspace":
+        raise PermissionError("Scratch workspace is redirected")
+    return workspace
+
+
 def _is_hidden_path(path: Path) -> bool:
     return any(part.startswith(".") for part in path.parts if part not in {"."})
 
@@ -90,6 +105,41 @@ def _relative_display_path(path: Path, root: Path) -> str:
         return path.as_posix()
     text = rel.as_posix()
     return text or "."
+
+
+def _listing_hint(path: Path, data_dir: Path) -> str:
+    """Point to an existing parent without guessing filenames or reading contents."""
+    parent = path
+    if not parent.is_relative_to(data_dir):
+        parent = data_dir
+    while parent != data_dir and not parent.is_dir():
+        parent = parent.parent
+    relative = json.dumps(_relative_display_path(parent, data_dir))
+    return (
+        f"Use list_dir(path={relative}, workspace_only=false), then use a returned "
+        "file's read_path with read_file."
+    )
+
+
+def _directory_description(path: Path, data_dir: Path) -> str:
+    relative = _relative_display_path(path, data_dir)
+    descriptions = {
+        ".": "Float's data root; use '.' here, not '/'.",
+        "workspace": "Scratch files written by write_file; Documents' Workspace folder.",
+        "files/workspace": "Default document-ingest and named-workspace folders.",
+        "themes": "Display-theme settings. Look for local notes in workspace or files/workspace.",
+    }
+    return descriptions.get(relative, "")
+
+
+_FILE_PATH_HELP = (
+    "Use entries[].read_path with read_file for files, or list_dir with "
+    "workspace_only=false for directories. Paths are relative to Float's data root. "
+    "workspace is writable scratch space; files/workspace holds default document folders. "
+    "Reopen recall source_ref identifiers with recall(query='memory_key:<key>') or "
+    "recall(query='knowledge_id:<id>'); a source label such as "
+    "Peer/workspace/note.md is not a verified local file path."
+)
 
 
 def _coerce_bounded_int(
@@ -106,12 +156,27 @@ def _coerce_bounded_int(
     return max(minimum, min(parsed, maximum))
 
 
+def _verify_file_signature(signature, user, name, payload, added_defaults):
+    """Accept older signed calls only when additive paging options are neutral."""
+    try:
+        verify_signature(signature, user, name, payload)
+    except PermissionError:
+        if any(payload[key] != default for key, default in added_defaults.items()):
+            raise
+        legacy = {
+            key: value for key, value in payload.items() if key not in added_defaults
+        }
+        verify_signature(signature, user, name, legacy)
+
+
 def list_dir(
     path: str = ".",
     workspace_only: bool = False,
     recursive: bool = False,
     include_hidden: bool = False,
     max_entries: int = 100,
+    name_contains: str = "",
+    offset: int = 0,
     *,
     user: str,
     signature: str,
@@ -124,41 +189,95 @@ def list_dir(
         "recursive": bool(recursive),
         "include_hidden": bool(include_hidden),
         "max_entries": int(max_entries or 100),
+        "name_contains": name_contains,
+        "offset": _coerce_bounded_int(offset, default=0, minimum=0, maximum=1_000_000),
     }
-    verify_signature(signature, user, "list_dir", payload)
+    _verify_file_signature(
+        signature, user, "list_dir", payload, {"name_contains": "", "offset": 0}
+    )
+    offset = payload["offset"]
+    name_filter = name_contains.casefold()
     data_dir, workspace_dir = _get_data_dirs()
-    root = workspace_dir if workspace_only else data_dir
+    root = (
+        _resolve_rooted_path(str(workspace_dir), data_dir)
+        if workspace_only
+        else data_dir
+    )
     limit = max(1, min(int(max_entries or 100), 200))
     normalized = _normalize_tool_path(path or ".", workspace_only=bool(workspace_only))
     resolved = _resolve_rooted_path(normalized, root)
+    private_root = data_dir / VOICE_DIRECTORY
+    if resolved.is_relative_to(private_root):
+        raise PermissionError("Use the voice controls to access this file.")
     if not resolved.exists():
-        raise FileNotFoundError(f"Directory not found: {resolved}")
+        raise FileNotFoundError(
+            f"Directory not found: {resolved}. {_listing_hint(resolved.parent, data_dir)}"
+        )
     if not resolved.is_dir():
-        raise NotADirectoryError(f"Not a directory: {resolved}")
+        read_path = json.dumps(_relative_display_path(resolved, data_dir))
+        raise NotADirectoryError(
+            f"Not a directory: {resolved}. Use read_file(path={read_path}) for this file."
+        )
 
-    if recursive:
-        candidates = sorted(
-            resolved.rglob("*"),
-            key=lambda entry: (
-                entry.is_file(),
-                _relative_display_path(entry, root).lower(),
-            ),
+    candidates = []
+    directories = [resolved]
+    visited = {resolved}
+    while directories:
+        directory = directories.pop()
+        try:
+            children = list(directory.iterdir())
+        except OSError:
+            continue
+        for entry in children:
+            try:
+                target = entry.resolve()
+            except (OSError, RuntimeError):
+                continue
+            if not target.is_relative_to(root) or target.is_relative_to(private_root):
+                continue
+            if entry.is_relative_to(private_root):
+                continue
+            if not include_hidden and (
+                _is_hidden_path(entry.relative_to(root))
+                or _is_hidden_path(target.relative_to(root))
+            ):
+                continue
+            candidates.append(entry)
+            # Prune excluded folders before traversal, including junction targets.
+            if recursive and entry.is_dir() and target not in visited:
+                visited.add(target)
+                directories.append(entry)
+    candidates.sort(
+        key=lambda entry: (
+            entry.is_file(),
+            _relative_display_path(entry, root).casefold(),
+            _relative_display_path(entry, root),
         )
-    else:
-        candidates = sorted(
-            resolved.iterdir(),
-            key=lambda entry: (
-                entry.is_file(),
-                entry.name.lower(),
-            ),
-        )
+    )
 
     entries: List[Dict[str, Any]] = []
     truncated = False
+    skipped = 0
     for entry in candidates:
+        # Resolve the full path so children of Windows junctions are covered too.
+        try:
+            target = entry.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if not target.is_relative_to(root):
+            continue
+        if entry.is_relative_to(private_root) or target.is_relative_to(private_root):
+            continue
         rel_path = _relative_display_path(entry, root)
         rel_obj = Path(rel_path)
-        if not include_hidden and _is_hidden_path(rel_obj):
+        if not include_hidden and (
+            _is_hidden_path(rel_obj) or _is_hidden_path(target.relative_to(root))
+        ):
+            continue
+        if name_filter and name_filter not in rel_path.casefold():
+            continue
+        if skipped < offset:
+            skipped += 1
             continue
         item: Dict[str, Any] = {
             "name": entry.name,
@@ -186,8 +305,21 @@ def list_dir(
         "recursive": bool(recursive),
         "include_hidden": bool(include_hidden),
         "count": len(entries),
+        "name_contains": name_contains,
+        "offset": offset,
+        "next_offset": offset + len(entries) if truncated else None,
+        "next_call": (
+            {
+                "tool": "list_dir",
+                "args": {**payload, "offset": offset + len(entries)},
+            }
+            if truncated
+            else None
+        ),
         "truncated": truncated,
         "entries": entries,
+        "description": _directory_description(resolved, data_dir),
+        "path_help": _FILE_PATH_HELP,
     }
 
 
@@ -196,6 +328,7 @@ def read_file(
     start_line: int = 1,
     line_count: int = 200,
     max_chars: int = 12000,
+    start_column: int = 1,
     *,
     user: str,
     signature: str,
@@ -216,27 +349,45 @@ def read_file(
     normalized_max_chars = _coerce_bounded_int(
         max_chars, default=12000, minimum=200, maximum=20000
     )
+    normalized_start_column = _coerce_bounded_int(
+        start_column, default=1, minimum=1, maximum=1_000_000_000
+    )
     payload = {
         "path": path,
         "start_line": normalized_start_line,
         "line_count": normalized_line_count,
         "max_chars": normalized_max_chars,
+        "start_column": normalized_start_column,
     }
-    verify_signature(signature, user, "read_file", payload)
+    _verify_file_signature(signature, user, "read_file", payload, {"start_column": 1})
     data_dir, _ = _get_data_dirs()
     normalized = _normalize_tool_path(path, workspace_only=False)
     resolved = _resolve_rooted_path(normalized, data_dir)
+    if resolved.is_relative_to(data_dir / VOICE_DIRECTORY):
+        raise PermissionError("Use the voice controls to access this file.")
+    if resolved.is_dir():
+        raise IsADirectoryError(
+            f"Path is a directory: {resolved}. {_listing_hint(resolved, data_dir)}"
+        )
     if not resolved.exists() or not resolved.is_file():
-        raise FileNotFoundError(f"File not found: {resolved}")
+        raise FileNotFoundError(
+            f"File not found: {resolved}. {_listing_hint(resolved.parent, data_dir)} "
+            "For a recall hit, reopen its source_ref identifier with "
+            "recall(query='memory_key:<key>') or recall(query='knowledge_id:<id>'); "
+            "source labels and memory keys are not filesystem paths."
+        )
     raw_text = resolved.read_text(encoding="utf-8", errors="ignore")
     lines = raw_text.splitlines()
     total_lines = len(lines)
     start_index = max(0, normalized_start_line - 1)
     selected = lines[start_index : start_index + normalized_line_count]
+    if selected:
+        selected[0] = selected[0][normalized_start_column - 1 :]
 
     excerpt_lines: List[str] = []
     chars_used = 0
     truncated_by_chars = False
+    partial_line = False
     for line in selected:
         separator_len = 1 if excerpt_lines else 0
         projected = chars_used + separator_len + len(line)
@@ -247,6 +398,7 @@ def read_file(
             excerpt_lines.append(line[:normalized_max_chars])
             chars_used = len(excerpt_lines[0])
             truncated_by_chars = True
+            partial_line = True
             break
         excerpt_lines.append(line)
         chars_used = projected
@@ -261,14 +413,15 @@ def read_file(
     truncated_by_lines = start_index + normalized_line_count < total_lines
     has_more = False
     next_start_line = None
-    if end_line < total_lines:
+    next_start_column = None
+    if partial_line:
+        has_more = True
+        next_start_line = normalized_start_line
+        next_start_column = normalized_start_column + chars_used
+    elif end_line < total_lines:
         has_more = True
         next_start_line = end_line + 1
-    elif truncated_by_chars:
-        has_more = True
-        next_start_line = (
-            end_line if end_line >= normalized_start_line else normalized_start_line
-        )
+        next_start_column = 1
 
     summary = (
         f"Read lines {normalized_start_line}-{end_line if end_line >= normalized_start_line else normalized_start_line} "
@@ -291,17 +444,31 @@ def read_file(
         "root": data_dir.as_posix(),
         "encoding": "utf-8",
         "start_line": normalized_start_line,
+        "start_column": normalized_start_column,
         "end_line": end_line,
         "returned_line_count": returned_lines,
         "requested_line_count": normalized_line_count,
         "total_lines": total_lines,
         "max_chars": normalized_max_chars,
         "truncated": bool(truncated_by_chars or truncated_by_lines),
-        "truncated_by": "chars"
-        if truncated_by_chars
-        else ("lines" if truncated_by_lines else None),
+        "truncated_by": (
+            "chars" if truncated_by_chars else ("lines" if truncated_by_lines else None)
+        ),
         "has_more": has_more,
         "next_start_line": next_start_line,
+        "next_start_column": next_start_column,
+        "next_call": (
+            {
+                "tool": "read_file",
+                "args": {
+                    **payload,
+                    "start_line": next_start_line,
+                    "start_column": next_start_column,
+                },
+            }
+            if has_more
+            else None
+        ),
         "size_bytes": size_bytes,
         "summary": summary,
         "text": excerpt,
@@ -322,9 +489,11 @@ def write_file(path: str, content: str, *, user: str, signature: str) -> str:
         "write_file",
         {"path": path, "content": content},
     )
-    _, workspace_dir = _get_data_dirs()
+    data_dir, workspace_dir = _get_data_dirs()
     normalized = _normalize_tool_path(path, workspace_only=True)
     resolved = _resolve_rooted_path(normalized, workspace_dir)
+    if resolved.is_relative_to(data_dir / VOICE_DIRECTORY):
+        raise PermissionError("Use the voice controls to access this file.")
     resolved.parent.mkdir(parents=True, exist_ok=True)
     resolved.write_text(content, encoding="utf-8")
     from app.services import privacy_filter_service

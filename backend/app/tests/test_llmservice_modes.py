@@ -172,6 +172,131 @@ def _build_sse_lines(*chunks):
     return lines
 
 
+@pytest.mark.parametrize(
+    ("mode", "endpoint"),
+    [
+        ("api", "https://example.test/v1/responses"),
+        ("server", "https://example.test/v1/chat/completions"),
+    ],
+    ids=["responses", "chat-server"],
+)
+def test_text_only_continuation_provider_payload_preserves_evidence_without_tools(
+    monkeypatch, mode, endpoint
+):
+    from app import routes
+
+    requests_sent = []
+
+    def fake_post(url, **kwargs):
+        requests_sent.append((url, json.dumps(kwargs["json"])))
+        if url.endswith("/responses"):
+            return DummyApiResponse({"output_text": "Here is the saved evidence."})
+        return DummyApiResponse(
+            {"choices": [{"message": {"content": "Here is the saved evidence."}}]}
+        )
+
+    monkeypatch.setattr("app.base_services.http_session.post", fake_post)
+    service = LLMService(
+        mode=mode,
+        config={
+            "api_url": endpoint,
+            "api_key": "synthetic-key",
+            "server_url": endpoint,
+            "server_presets": [],
+            "openai_provider_transport": "http",
+            "openai_responses_ws_enabled": False,
+        },
+    )
+    successful_evidence = json.dumps(
+        {
+            "name": "recall",
+            "status": "complete",
+            "result": {"ok": True, "data": {"value": "I learn from tested evidence."}},
+        }
+    )
+    failed_evidence = json.dumps(
+        {
+            "name": "read_file",
+            "status": "error",
+            "result": {"ok": False, "error": "File not found: themes/philosophy.md"},
+        }
+    )
+    source_context = ModelContext(
+        system_prompt=(
+            "**Style:** Explain the evidence clearly.\n\n"
+            "**Action loop:** Invoke another tool when needed.\n\n"
+            "**Tool-use policy:** Keep making calls until done.\n\n"
+            + routes._tool_call_prompt_hint(None)
+            + "\n\n"
+            + routes._TOOL_DISCOVERY_PROMPT_HINT
+        ),
+        tools=[
+            {
+                "name": "recall",
+                "description": "Synthetic native definition marker.",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+        messages=[
+            {"role": "user", "content": "Describe how I learn from my saved notes."},
+            {
+                "role": "system",
+                "content": successful_evidence,
+                "metadata": {"turn_message_key": "prior_tool_results"},
+            },
+            {
+                "role": "system",
+                "content": failed_evidence,
+                "metadata": {"turn_message_key": "tool_result"},
+            },
+            {
+                "role": "system",
+                "content": "Budget marker: one more tool round remains.",
+                "metadata": {"turn_message_key": "tool_budget"},
+            },
+            {
+                "role": "system",
+                "content": "Continuation marker: invoke the next useful tool.",
+                "metadata": {"turn_message_key": "continuation"},
+            },
+        ],
+    )
+    source_context.system_prompt = routes._with_available_tools_prompt(
+        source_context.system_prompt, source_context.tools
+    )
+    result = service.generate(
+        [],
+        context=routes._text_only_continuation_context(source_context),
+        session_id="synthetic-text-only-continuation",
+        model="synthetic-model",
+    )
+
+    assert result["text"] == "Here is the saved evidence."
+    assert len(requests_sent) == 1
+    url, serialized_request = requests_sent[0]
+    assert url == endpoint
+    payload = json.loads(serialized_request)
+    assert not {
+        "tools",
+        "tool_executor",
+        "native_tool_definitions",
+        "tool_choice",
+    }.intersection(payload)
+    for evidence in (successful_evidence, failed_evidence):
+        assert json.dumps(evidence)[1:-1] in serialized_request
+    assert "Explain the evidence clearly." in serialized_request
+    for removed in (
+        "Synthetic native definition marker",
+        "Action loop",
+        "Tool-use policy",
+        "Tool call syntax for this turn",
+        "Budget marker",
+        "Continuation marker",
+        routes._TOOL_DISCOVERY_PROMPT_HINT,
+    ):
+        assert json.dumps(removed)[1:-1] not in serialized_request
+
+
 def test_generate_api_responses_persists_response_ids_and_writes_capture(
     monkeypatch, tmp_path
 ):

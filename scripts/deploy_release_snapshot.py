@@ -28,6 +28,7 @@ INSTALL_SCHEMA_VERSION = 1
 RETIRED_SHIPPED_PATHS = frozenset(
     {
         "backend/app/services/tests/test_threads_embedding_bakeoff_eval.py",
+        "backend/app/tests/test_tool_confusion_api_eval.py",
     }
 )
 
@@ -72,12 +73,55 @@ def _normalized_relative(value: Any) -> str:
 
 def _safe_destination(target: Path, relative: str) -> Path:
     normalized = _normalized_relative(relative)
-    destination = (target / Path(normalized)).resolve()
+    lexical_destination = target / Path(normalized)
+    release.reject_linked_path(target, lexical_destination)
+    destination = lexical_destination.resolve()
     try:
-        destination.relative_to(target)
+        resolved_relative = destination.relative_to(target).as_posix()
     except ValueError as exc:
         raise ValueError(f"Deployment path escapes the target: {relative}") from exc
+    if resolved_relative not in {
+        release.BUILD_RECEIPT_NAME,
+        release.DEPLOYMENT_MANIFEST_NAME,
+        *RETIRED_SHIPPED_PATHS,
+    } and not release.is_manifest_relative_path(resolved_relative):
+        raise ValueError(f"Deployment resolves to a non-shipped path: {relative}")
     return destination
+
+
+def _iter_unlinked_files(
+    root: Path, path: Path, *, shipped_only: bool = False
+) -> Iterable[Path]:
+    release.reject_linked_path(root, path)
+    if not path.exists():
+        return
+    if path.is_file():
+        yield path
+        return
+    for directory, directories, filenames in os.walk(path, followlinks=False):
+        directory_path = Path(directory)
+        if shipped_only:
+            directories[:] = [
+                name
+                for name in directories
+                if not release.is_relative_excluded(
+                    (directory_path / name).relative_to(root).as_posix()
+                )
+            ]
+            filenames = [
+                name
+                for name in filenames
+                if not release.is_relative_excluded(
+                    (directory_path / name).relative_to(root).as_posix()
+                )
+            ]
+        # Check directories before os.walk can enter a Windows junction.
+        for name in [*directories, *filenames]:
+            release.reject_linked_path(root, directory_path / name)
+        for name in filenames:
+            candidate = directory_path / name
+            if candidate.is_file():
+                yield candidate
 
 
 def _snapshot_digest(snapshot: Path, relatives: Iterable[str]) -> str:
@@ -90,7 +134,7 @@ def _snapshot_digest(snapshot: Path, relatives: Iterable[str]) -> str:
 
 
 def inspect_snapshot(snapshot: Path) -> dict[str, Any]:
-    receipt_path = snapshot / release.BUILD_RECEIPT_NAME
+    receipt_path = _safe_destination(snapshot, release.BUILD_RECEIPT_NAME)
     receipt = _read_json(receipt_path)
     if not receipt:
         raise ValueError(
@@ -98,9 +142,7 @@ def inspect_snapshot(snapshot: Path) -> dict[str, Any]:
         )
     shipped: list[str] = []
     all_files: list[str] = []
-    for path in sorted(snapshot.rglob("*")):
-        if not path.is_file():
-            continue
+    for path in _iter_unlinked_files(snapshot, snapshot):
         relative = path.relative_to(snapshot).as_posix()
         all_files.append(relative)
         if relative == release.BUILD_RECEIPT_NAME:
@@ -116,14 +158,14 @@ def inspect_snapshot(snapshot: Path) -> dict[str, Any]:
         )
     return {
         "receipt": receipt,
-        "shipped_files": shipped,
-        "installed_files": all_files,
+        "shipped_files": sorted(shipped),
+        "installed_files": sorted(all_files),
         "snapshot_digest": actual_digest,
     }
 
 
 def _installed_manifest_path(target: Path) -> Path:
-    return target / release.DEPLOYMENT_MANIFEST_NAME
+    return _safe_destination(target, release.DEPLOYMENT_MANIFEST_NAME)
 
 
 def _manifest_files(payload: dict[str, Any]) -> set[str]:
@@ -150,16 +192,11 @@ def discover_shipped_files(target: Path) -> set[str]:
     discovered: set[str] = set()
     for item in [*release.INCLUDE_PATHS, *sorted(release.OPTIONAL_PATHS)]:
         candidate = target / item
-        if not candidate.exists():
-            continue
-        paths = [candidate] if candidate.is_file() else candidate.rglob("*")
-        for path in paths:
-            if not path.is_file():
-                continue
+        for path in _iter_unlinked_files(target, candidate, shipped_only=True):
             relative = path.relative_to(target).as_posix()
             if release.is_manifest_relative_path(relative):
                 discovered.add(relative)
-    receipt = target / release.BUILD_RECEIPT_NAME
+    receipt = _safe_destination(target, release.BUILD_RECEIPT_NAME)
     if receipt.is_file():
         discovered.add(release.BUILD_RECEIPT_NAME)
     return discovered
@@ -171,6 +208,8 @@ def build_deployment_plan(
     target: Path,
     bootstrap_prune: bool = False,
 ) -> dict[str, Any]:
+    release.reject_linked_path(snapshot.expanduser(), snapshot.expanduser())
+    release.reject_linked_path(target.expanduser(), target.expanduser())
     snapshot = snapshot.expanduser().resolve()
     target = target.expanduser().resolve()
     if not snapshot.is_dir():
@@ -206,6 +245,8 @@ def build_deployment_plan(
         else:
             changed.append(relative)
     stale = sorted(baseline - incoming)
+    for relative in stale:
+        _safe_destination(target, relative)
     return {
         **inspected,
         "snapshot": snapshot,
@@ -284,11 +325,33 @@ def _record_software_install_event(
 
 
 def apply_deployment_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    release.reject_linked_path(Path(plan["snapshot"]), Path(plan["snapshot"]))
+    release.reject_linked_path(Path(plan["target"]), Path(plan["target"]))
     snapshot = Path(plan["snapshot"]).resolve()
     target = Path(plan["target"]).resolve()
     changed = list(plan.get("changed_files") or [])
     stale = list(plan.get("stale_files") or [])
     previous_manifest = _read_json(_installed_manifest_path(target))
+    _manifest_files(previous_manifest)
+
+    inspected = inspect_snapshot(snapshot)
+    installed = set(plan["installed_files"])
+    if (
+        inspected["snapshot_digest"] != plan.get("snapshot_digest")
+        or set(inspected["installed_files"]) != installed
+    ):
+        raise ValueError("Snapshot changed after the deployment plan was created")
+    if not set(changed).issubset(installed) or set(stale).intersection(installed):
+        raise ValueError("Deployment plan contains inconsistent file lists")
+    _manifest_files({"installed_files": stale})
+
+    # Fail before the first write if any later copy/delete was redirected after
+    # planning. Each operation also repeats the check at its mutation boundary.
+    for relative in sorted(installed):
+        _safe_destination(snapshot, relative)
+        _safe_destination(target, relative)
+    for relative in stale:
+        _safe_destination(target, relative)
 
     for relative in changed:
         _copy_atomic(

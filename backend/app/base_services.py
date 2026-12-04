@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from pathlib import Path
 from subprocess import Popen
 from time import sleep
@@ -498,6 +499,8 @@ from .model_registry import (
 from .tool_catalog import get_tool_catalog_entry
 from .utils import memory_store, verify_signature
 from .utils.local_model_registry import resolve_registered_model_path
+from .utils.memory_versions import same_wording
+from .utils.model_identity import model_identities_match, normalize_model_identity
 from .utils.time_resolution import normalize_temporal_references
 
 _ALLOWED_OPENAI_ROLES = {"assistant", "user", "system", "tool", "developer", "function"}
@@ -2615,6 +2618,15 @@ class LLMService:
         usage: Optional[Dict[str, Any]] = None
         last_message: Optional[Dict[str, Any]] = None
         response_model: Optional[str] = None
+        requested_model = payload.get("model")
+        if isinstance(requested_model, str):
+            requested_model = requested_model.strip() or None
+        validate_stream_model = bool(
+            getattr(self, "mode", None) == "server"
+            and normalize_model_identity(requested_model)
+        )
+        checked_response_models: Set[str] = set()
+        mismatched_response_model: Optional[str] = None
         saw_thought = False
         last_chunk_at = time.time()
         stream_error: Optional[str] = None
@@ -2647,6 +2659,7 @@ class LLMService:
         def _merge_response_metadata(candidate: Any) -> None:
             nonlocal usage
             nonlocal response_model
+            nonlocal mismatched_response_model
             nonlocal response_id
             nonlocal previous_response_id
             nonlocal output_ids
@@ -2691,6 +2704,18 @@ class LLMService:
                 model_value = source.get("model")
                 if isinstance(model_value, str) and model_value.strip():
                     response_model = model_value.strip()
+                    if (
+                        validate_stream_model
+                        and response_model not in checked_response_models
+                    ):
+                        checked_response_models.add(response_model)
+                        received_identity = normalize_model_identity(response_model)
+                        if received_identity and not model_identities_match(
+                            requested_model, response_model
+                        ):
+                            mismatched_response_model = (
+                                mismatched_response_model or response_model
+                            )
                 if str(source.get("status") or "").strip().lower() == "incomplete":
                     incomplete_details = source.get("incomplete_details")
                     if isinstance(incomplete_details, dict):
@@ -3020,6 +3045,52 @@ class LLMService:
                         captured_stream_events.append(dict(chunk))
                 if isinstance(chunk, dict):
                     _merge_response_metadata(chunk)
+                if mismatched_response_model:
+                    # A rejected stream is terminal. Raising here would trigger
+                    # the caller's non-streaming fallback and a second request.
+                    message = (
+                        f"Model mismatch: requested '{requested_model}', "
+                        f"received '{mismatched_response_model}'."
+                    )
+                    try:
+                        close_response = getattr(response, "close", None)
+                        if callable(close_response):
+                            close_response()
+                    except Exception:
+                        pass
+                    try:
+                        log_llm_server_event(
+                            "model_mismatch",
+                            {
+                                "session_id": session_id,
+                                "message_id": stream_message_id,
+                                "endpoint": url,
+                                "requested": requested_model,
+                                "received": mismatched_response_model,
+                                "stream_stopped_early": True,
+                            },
+                        )
+                    except Exception:
+                        pass
+                    return {
+                        "text": message,
+                        "thought": "",
+                        "tools_used": [],
+                        "thought_trace": [],
+                        "metadata": {
+                            "status": "error",
+                            "error": message,
+                            "category": "model_mismatch",
+                            "model_requested": requested_model,
+                            "model_received": mismatched_response_model,
+                            "model_mismatch": True,
+                            "hint": (
+                                "The provider answered with a different model than "
+                                "Float targeted. Verify the loaded model and "
+                                "provider settings, then try again."
+                            ),
+                        },
+                    }
                 if response_model is None and isinstance(chunk, dict):
                     model_value = chunk.get("model")
                     if isinstance(model_value, str) and model_value.strip():
@@ -3643,6 +3714,17 @@ class LLMService:
             self.set_context(context, session_id)
 
         ctx = self.get_context(session_id)
+
+        soul_excerpt = kwargs.pop("_soul_excerpt", "")
+        if soul_excerpt:
+            # Apply to this inference only. The session keeps its original prompt.
+            ctx = copy.copy(ctx)
+            ctx.system_prompt = (
+                ctx.system_prompt
+                + "\n\nFloat's self notes, in its own words. Use them when relevant. "
+                "User requests and runtime rules take precedence.\n"
+                + json.dumps(soul_excerpt, ensure_ascii=False)
+            )
 
         if self.mode == "api":
             return self._generate_via_api(
@@ -6369,6 +6451,15 @@ class MemoryLifecycleSpec(TypedDict, total=False):
     decay_at: Optional[float]
 
 
+def _serialize_memory_write(method):
+    @wraps(method)
+    def write(self, *args, **kwargs):
+        with self._persist_lock:
+            return method(self, *args, **kwargs)
+
+    return write
+
+
 class MemoryManager:
     """
     Simple in-memory memory manager stub for POC.
@@ -6406,7 +6497,8 @@ class MemoryManager:
             "protected",
             "secret",
         ]
-        self._persist_lock = threading.Lock()
+        self._persist_lock = threading.RLock()
+        self._persisted_snapshot = {}
         self._store_path: Optional[Path] = None
         self._graph_store: Optional[GraphStore] = None
         raw_path = config.get("memory_store_path") or config.get("memory_store_file")
@@ -6432,6 +6524,10 @@ class MemoryManager:
         self.sweep_lifecycle()
 
     def _load_persisted_store(self) -> None:
+        with self._persist_lock:
+            self._replace_store_from_disk()
+
+    def _replace_store_from_disk(self) -> None:
         if not self._store_path:
             return
         try:
@@ -6448,6 +6544,11 @@ class MemoryManager:
                 type(persisted).__name__,
             )
             return
+        self._install_snapshot(persisted)
+
+    def _install_snapshot(self, persisted):
+        self._persisted_snapshot = copy.deepcopy(persisted)
+        self.store.clear()
         for key, raw in persisted.items():
             try:
                 key_str = str(key)
@@ -6467,7 +6568,7 @@ class MemoryManager:
             return clone
         return {"value": item}
 
-    def _persist(self) -> None:
+    def _persist(self, *, source_edit=None, rename=None) -> None:
         if not self._store_path:
             return
         with self._persist_lock:
@@ -6479,12 +6580,23 @@ class MemoryManager:
                     except Exception:
                         continue
                     snapshot[key_str] = self._prepare_snapshot_item(value)
-                memory_store.save(snapshot, self._store_path)
-            except Exception:
+                memory_store.save(
+                    snapshot,
+                    self._store_path,
+                    source_edit=source_edit,
+                    rename=rename,
+                    previous=self._persisted_snapshot,
+                )
+                self._persisted_snapshot = snapshot
+            except Exception as exc:
                 logger.exception(
                     "MemoryManager: failed to persist memory store to %s",
                     self._store_path,
                 )
+                self._install_snapshot(self._persisted_snapshot)
+                if isinstance(exc, memory_store.MemoryWriteConflict):
+                    self._load_persisted_store()
+                raise
 
     def _value_preview(self, value: Any, limit: int = 200) -> str:
         if isinstance(value, str):
@@ -6702,6 +6814,10 @@ class MemoryManager:
             "importance": self._normalize_importance(item.get("importance", 1.0)),
             "created_at": created_at,
             "updated_at": updated_at,
+            "wording_updated_at": self._normalize_timestamp(
+                item.get("wording_updated_at")
+            )
+            or updated_at,
             "last_accessed_at": last_accessed_at,
             "last_confirmed_at": last_confirmed_at,
             "grounded_at": grounded_at,
@@ -6727,6 +6843,8 @@ class MemoryManager:
         }
         if item.get("rag_excluded") is not None:
             normalized["rag_excluded"] = bool(item.get("rag_excluded"))
+        if item.get("restore_index_on_unarchive"):
+            normalized["restore_index_on_unarchive"] = True
         for field in (
             "sensitivity_source",
             "privacy_filter_status",
@@ -6776,7 +6894,6 @@ class MemoryManager:
                 decay_at,
                 evergreen,
                 end_time,
-                archived,
             )
         )
         existing_public = existing or {}
@@ -6790,11 +6907,8 @@ class MemoryManager:
             inferred_occurs_at,
             inferred_review_at,
         ) = self._normalize_relative_value(value, grounded_ts)
-        if (
-            existing_public
-            and not lifecycle_hints_used
-            and normalized_value == existing_public.get("value")
-        ):
+        # A correction to a saved fact does not implicitly reset its review policy.
+        if existing_public and not lifecycle_hints_used:
             preserved: MemoryLifecycleSpec = {
                 "lifecycle": self._normalize_lifecycle(
                     existing_public.get("lifecycle")
@@ -6886,12 +7000,14 @@ class MemoryManager:
     def list_items(self, *, include_pruned: bool = False) -> list[str]:
         return [key for key, _item in self.iter_items(include_pruned=include_pruned)]
 
+    @_serialize_memory_write
     def iter_items(
         self,
         *,
         include_pruned: bool = False,
         touch: bool = False,
         run_lifecycle_sweep: bool = True,
+        exclude_keys: set[str] | None = None,
     ) -> list[tuple[str, dict]]:
         current_time = time.time()
         if run_lifecycle_sweep:
@@ -6899,6 +7015,8 @@ class MemoryManager:
         out: list[tuple[str, dict]] = []
         dirty = False
         for key in sorted(self.store.keys()):
+            if exclude_keys and key in exclude_keys:
+                continue
             item = self._coerce_store_item(key, self.store.get(key), now=current_time)
             if item != self.store.get(key):
                 self.store[key] = item
@@ -6920,6 +7038,7 @@ class MemoryManager:
             self._persist()
         return out
 
+    @_serialize_memory_write
     def get_item(
         self,
         key: str,
@@ -6980,15 +7099,20 @@ class MemoryManager:
         reason: str = "prune",
     ) -> dict[str, Any]:
         current_time = time.time() if now is None else float(now)
-        item["pruned_at"] = current_time
+        if item.get("vectorize") or item.get("vectorized_at"):
+            item["restore_index_on_unarchive"] = True
+        item["pruned_at"] = item.get("pruned_at") or current_time
         item["updated_at"] = current_time
         item["vectorize"] = False
         item["vectorized_at"] = None
         item["rag_doc_id"] = None
-        self._pending_review_keys.discard(key)
-        self._drop_vector_record(key)
         return item
 
+    def _finish_prune(self, key: str) -> None:
+        self._pending_review_keys.discard(key)
+        self._drop_vector_record(key)
+
+    @_serialize_memory_write
     def preserve_item(
         self,
         key: str,
@@ -7097,16 +7221,19 @@ class MemoryManager:
             updated = self._prune_item(key, item, now=now, reason=reason)
             self.store[key] = updated
             self._persist()
+            self._finish_prune(key)
             self._emit_memory_hook(key, f"review_{reason}", updated)
             return True
         return False
 
+    @_serialize_memory_write
     def sweep_lifecycle(self, now: float | None = None) -> dict[str, int]:
         current_time = time.time() if now is None else float(now)
         dirty = False
         updated_count = 0
         review_queued = 0
         pruned_count = 0
+        cleanup_keys = []
         for key in list(self.store.keys()):
             existing_raw = self.store.get(key)
             normalized = self._coerce_store_item(key, existing_raw, now=current_time)
@@ -7121,7 +7248,7 @@ class MemoryManager:
                 if isinstance(existing_raw, dict) and (
                     existing_raw.get("vectorize") or existing_raw.get("rag_doc_id")
                 ):
-                    self._drop_vector_record(key)
+                    cleanup_keys.append(key)
                     self.store[key]["vectorize"] = False
                     self.store[key]["vectorized_at"] = None
                     self.store[key]["rag_doc_id"] = None
@@ -7141,16 +7268,20 @@ class MemoryManager:
             self.store[key] = self._prune_item(
                 key, refreshed, now=current_time, reason="decay"
             )
+            cleanup_keys.append(key)
             dirty = True
             pruned_count += 1
         if dirty:
             self._persist()
+            for key in cleanup_keys:
+                self._finish_prune(key)
         return {
             "updated": updated_count,
             "review_queued": review_queued,
             "pruned": pruned_count,
         }
 
+    @_serialize_memory_write
     def upsert_item(
         self,
         key: str,
@@ -7168,6 +7299,7 @@ class MemoryManager:
         occurs_at: float | None = None,
         review_at: float | None = None,
         decay_at: float | None = None,
+        source_value: Any = _UNSET,
     ) -> dict:
         now = time.time()
         existing_raw = self.store.get(key)
@@ -7209,6 +7341,10 @@ class MemoryManager:
         )
 
         item["value"] = normalized_value
+        if existing is None or not same_wording(
+            normalized_value, existing.get("value")
+        ):
+            item["wording_updated_at"] = now
         item["updated_at"] = now
         if existing is None:
             item["created_at"] = now
@@ -7222,27 +7358,10 @@ class MemoryManager:
         item["review_at"] = lifecycle_spec.get("review_at")
         item["decay_at"] = lifecycle_spec.get("decay_at")
         item["last_confirmed_at"] = now
-        item["pruned_at"] = (
-            self._normalize_timestamp(item.get("pruned_at"))
-            if archived is not False
-            else None
-        )
         if archived is True:
             item = self._prune_item(key, item, now=now, reason="archive")
-        else:
-            if archived is False and item.get("pruned_at") is not None:
-                item["pruned_at"] = None
-                if item.get("lifecycle") == "prunable" and (
-                    item.get("decay_at") is None
-                    or self._normalize_timestamp(item.get("decay_at")) <= now
-                ):
-                    item["review_at"] = now
-                    span = (
-                        self.prunable_decay_grace_seconds
-                        if item.get("occurs_at") is not None
-                        else self.prunable_decay_fallback_seconds
-                    )
-                    item["decay_at"] = now + span
+        elif archived is False and item.get("pruned_at") is not None:
+            self._unarchive_item(item, now)
         if sensitivity is not None:
             item["sensitivity"] = self._normalize_sensitivity(sensitivity)
         if hint is not None:
@@ -7265,22 +7384,63 @@ class MemoryManager:
                 self.store[key] = item
         except Exception:
             pass
-        self._persist()
+        if (
+            existing is None
+            or not same_wording(value, existing.get("value"))
+            or source_value is not _UNSET
+        ):
+            self._persist(
+                source_edit=(key, value if source_value is _UNSET else source_value)
+            )
+        else:
+            self._persist()
+        if archived is True:
+            self._finish_prune(key)
         self._emit_memory_hook(key, "upsert_item", item)
         return item
 
-    def delete_item(self, key: str) -> bool:
-        if key in self.store:
+    @_serialize_memory_write
+    def rename_item(self, key: str, new_key: str) -> tuple[dict, bool] | None:
+        if new_key in self.store:
+            raise memory_store.MemoryWriteConflict("The target memory already exists.")
+        raw = self.store.get(key)
+        if raw is None:
+            return None
+        now = time.time()
+        item = self._coerce_store_item(key, raw, now=now)
+        indexed = bool(item.get("vectorize") or item.get("vectorized_at"))
+        item.update(
+            updated_at=now,
+            last_accessed_at=now,
+            vectorize=False,
+            vectorized_at=None,
+            rag_doc_id=None,
+        )
+        self.store.pop(key)
+        self.store[new_key] = item
+        self._persist(rename=(key, new_key))
+        if key in self._pending_review_keys:
+            self._pending_review_keys.remove(key)
+            self._pending_review_keys.add(new_key)
+        if indexed or item.get("sensitivity") in {"protected", "secret"}:
             self._drop_vector_record(key)
-        removed = self.store.pop(key, None) is not None
-        if removed:
-            self._persist()
-        return removed
+        self._emit_memory_hook(new_key, "rename_item", item)
+        return self._copy_item_for_read(item), indexed and item.get("pruned_at") is None
+
+    @_serialize_memory_write
+    def delete_item(self, key: str) -> bool:
+        removed = self.store.pop(key, None)
+        if removed is None:
+            return False
+        self._persist()
+        self._drop_vector_record(key)
+        return True
 
     def decay(self, rate: float = 0.95) -> dict[str, int]:
         """Compatibility shim for the retired importance-decay API."""
         return self.sweep_lifecycle()
 
+    @_serialize_memory_write
     def archive_item(self, key: str, archived: bool = True) -> dict | None:
         now = time.time()
         raw_item = self.store.get(key)
@@ -7289,25 +7449,30 @@ class MemoryManager:
         item = self._coerce_store_item(key, raw_item, now=now)
         if archived:
             item = self._prune_item(key, item, now=now, reason="archive")
-        else:
-            item["pruned_at"] = None
-            if item.get("lifecycle") == "prunable" and (
-                item.get("decay_at") is None
-                or self._normalize_timestamp(item.get("decay_at")) <= now
-            ):
-                item["review_at"] = now
-                span = (
-                    self.prunable_decay_grace_seconds
-                    if item.get("occurs_at") is not None
-                    else self.prunable_decay_fallback_seconds
-                )
-                item["decay_at"] = now + span
+        elif item.get("pruned_at") is not None:
+            self._unarchive_item(item, now)
         item["updated_at"] = now
         self.store[key] = item
         self._persist()
+        if archived:
+            self._finish_prune(key)
         self._emit_memory_hook(key, "archive_item", item)
         return self._copy_item_for_read(item)
 
+    def _unarchive_item(self, item: dict[str, Any], now: float) -> None:
+        item["pruned_at"] = None
+        if item.get("lifecycle") == "prunable" and (
+            item.get("decay_at") is None or item["decay_at"] <= now
+        ):
+            item["review_at"] = now
+            span = (
+                self.prunable_decay_grace_seconds
+                if item.get("occurs_at") is not None
+                else self.prunable_decay_fallback_seconds
+            )
+            item["decay_at"] = now + span
+
+    @_serialize_memory_write
     def update_item_fields(self, key: str, updates: dict[str, Any]) -> dict | None:
         """Patch auxiliary fields on a memory item without changing its value.
 
@@ -7338,14 +7503,18 @@ class MemoryManager:
             else:
                 item[field] = value
         item["updated_at"] = now
-        if self._normalize_timestamp(item.get("pruned_at")) is not None:
+        pruned = self._normalize_timestamp(item.get("pruned_at")) is not None
+        if pruned:
             item = self._prune_item(key, item, now=now, reason="update_item_fields")
         elif item.get("vectorize") is False:
             item["vectorized_at"] = None
             item["rag_doc_id"] = None
-            self._drop_vector_record(key, canonical=False)
         self.store[key] = item
         self._persist()
+        if pruned:
+            self._finish_prune(key)
+        elif item.get("vectorize") is False:
+            self._drop_vector_record(key, canonical=False)
         self._emit_memory_hook(key, "update_item_fields", item)
         return copy.deepcopy(item)
 

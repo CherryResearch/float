@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -74,6 +75,15 @@ EXCLUDED_PARTS = {
     "dist",
     "node_modules",
     "venv",
+    "agents.md",
+    ".dev_state.json",
+    "user_settings.json",
+    "devices.json",
+    "blobs",
+    "conversations",
+    "data",
+    "logs",
+    "models",
 }
 
 EXCLUDED_PREFIXES = (
@@ -161,7 +171,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Remove an existing output directory before copying.",
+        help="Replace an unchanged prior release snapshot with a valid build receipt.",
     )
     parser.add_argument(
         "--build-code",
@@ -184,15 +194,19 @@ def rel_path(path: Path) -> str:
 
 
 def is_relative_excluded(relative: str) -> bool:
-    relative = str(relative or "").replace("\\", "/").strip().strip("/")
+    relative = str(relative or "").replace("\\", "/").strip().strip("/").casefold()
     if any(
-        relative == prefix.rstrip("/") or relative.startswith(prefix)
+        relative == prefix.rstrip("/").casefold()
+        or relative.startswith(prefix.casefold())
         for prefix in EXCLUDED_PREFIXES
     ):
         return True
     if any(fnmatch.fnmatchcase(relative, pattern) for pattern in EXCLUDED_GLOBS):
         return True
-    return any(part in EXCLUDED_PARTS for part in Path(relative).parts)
+    return any(
+        ":" in part or part.rstrip(" .") in EXCLUDED_PARTS or part.startswith(".env")
+        for part in Path(relative).parts
+    )
 
 
 def is_excluded(path: Path) -> bool:
@@ -210,14 +224,41 @@ def is_manifest_relative_path(relative: str) -> bool:
     return normalized in OPTIONAL_PATHS
 
 
+def reject_linked_path(root: Path, path: Path) -> None:
+    """Reject linked components without following them, including Windows junctions."""
+    root = Path(os.path.abspath(root))
+    path = Path(os.path.abspath(path))
+    try:
+        relative = path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Release path is outside its root: {path}") from exc
+    current = root
+    for part in (None, *relative.parts):
+        if part is not None:
+            current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        ):
+            raise ValueError(
+                f"Release path contains a linked/reparse component: {current}"
+            )
+
+
 def iter_dir_files(src: Path) -> list[Path]:
     files: list[Path] = []
     stack = [src]
     while stack:
         current = stack.pop()
+        reject_linked_path(REPO_ROOT, current)
         for child in sorted(current.iterdir(), reverse=True):
             if is_excluded(child):
                 continue
+            reject_linked_path(REPO_ROOT, child)
             if child.is_dir():
                 stack.append(child)
                 continue
@@ -230,6 +271,7 @@ def iter_manifest_files() -> tuple[list[Path], list[str]]:
     missing: list[str] = []
     for item in INCLUDE_PATHS:
         src = REPO_ROOT / item
+        reject_linked_path(REPO_ROOT, src)
         if not src.exists():
             missing.append(item)
             continue
@@ -240,23 +282,85 @@ def iter_manifest_files() -> tuple[list[Path], list[str]]:
         files.extend(iter_dir_files(src))
     for item in OPTIONAL_PATHS:
         src = REPO_ROOT / item
+        reject_linked_path(REPO_ROOT, src)
         if src.exists() and src.is_file() and not is_excluded(src):
             files.append(src)
     unique_files = sorted(set(files), key=lambda path: rel_path(path))
     return unique_files, missing
 
 
+def _snapshot_files(output_dir: Path) -> list[Path]:
+    files: list[Path] = []
+    stack = [output_dir]
+    while stack:
+        current = stack.pop()
+        reject_linked_path(output_dir, current)
+        for child in current.iterdir():
+            reject_linked_path(output_dir, child)
+            relative = child.relative_to(output_dir).as_posix()
+            directory = child.is_dir()
+            allowed = is_manifest_relative_path(relative) or (
+                directory
+                and any(item.startswith(f"{relative}/") for item in INCLUDE_PATHS)
+            )
+            if not allowed and relative != BUILD_RECEIPT_NAME:
+                raise ValueError(f"Snapshot contains a non-shipped path: {relative}")
+            if directory:
+                stack.append(child)
+            else:
+                files.append(child)
+    return files
+
+
+def _verify_replaceable_snapshot(output_dir: Path) -> None:
+    files = _snapshot_files(output_dir)
+    receipt_path = output_dir / BUILD_RECEIPT_NAME
+    if not receipt_path.is_file() or receipt_path.stat().st_size > 32768:
+        raise ValueError("--force requires a verified prior release snapshot.")
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("--force requires a valid release build receipt.") from exc
+    if not isinstance(receipt, dict) or receipt.get("schema_version") != 1:
+        raise ValueError("--force requires a valid release build receipt.")
+    expected = receipt.get("snapshot_digest")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError("--force requires a valid release snapshot digest.")
+    content_files = [path for path in files if path != receipt_path]
+    if snapshot_digest(content_files, root=output_dir) != expected:
+        raise ValueError("--force refuses a snapshot with changed or extra files.")
+
+
 def copy_snapshot(files: list[Path], output_dir: Path, force: bool) -> None:
+    output_dir = Path(os.path.abspath(output_dir))
+    reject_linked_path(Path(output_dir.anchor), output_dir)
+    source_root = REPO_ROOT.resolve()
+    if output_dir == source_root or output_dir in source_root.parents:
+        raise ValueError(
+            "Snapshot output cannot replace the source root or its ancestors."
+        )
+    if output_dir.is_relative_to(source_root) and is_manifest_relative_path(
+        output_dir.relative_to(source_root).as_posix()
+    ):
+        raise ValueError("Snapshot output cannot be inside shipped source paths.")
+    # Validate every input before replacing any existing snapshot.
+    for src in files:
+        reject_linked_path(REPO_ROOT, src)
+        if not src.is_file() or not is_manifest_relative_path(rel_path(src)):
+            raise ValueError(f"Invalid release source file: {rel_path(src)}")
     if output_dir.exists():
         if not force:
             raise SystemExit(
                 f"Output directory already exists: {output_dir}\n"
                 "Re-run with --force to replace it."
             )
+        _verify_replaceable_snapshot(output_dir)
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     for src in files:
+        reject_linked_path(REPO_ROOT, src)
         dest = output_dir / rel_path(src)
+        reject_linked_path(output_dir, dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dest)
 
@@ -309,11 +413,14 @@ def snapshot_source_dirty() -> bool:
     return False
 
 
-def snapshot_digest(files: list[Path]) -> str:
+def snapshot_digest(files: list[Path], *, root: Path | None = None) -> str:
+    root = REPO_ROOT if root is None else root
     manifest = hashlib.sha256()
-    for path in sorted(files, key=rel_path):
+    for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
+        reject_linked_path(root, path)
         content_hash = hashlib.sha256(path.read_bytes()).hexdigest()
-        manifest.update(f"{rel_path(path)}\t{content_hash}\n".encode("utf-8"))
+        relative = path.relative_to(root).as_posix()
+        manifest.update(f"{relative}\t{content_hash}\n".encode("utf-8"))
     return manifest.hexdigest()
 
 
@@ -334,7 +441,9 @@ def write_build_receipt(
         "build_code": code,
         "source_revision": source_revision(),
         "source_dirty": snapshot_source_dirty(),
-        "snapshot_digest": snapshot_digest(files),
+        "snapshot_digest": snapshot_digest(
+            [output_dir / rel_path(path) for path in files], root=output_dir
+        ),
         "built_at": datetime.now(tz=timezone.utc).isoformat(),
     }
     (output_dir / BUILD_RECEIPT_NAME).write_text(
@@ -347,6 +456,7 @@ def write_build_receipt(
 def scan_text_files(files: list[Path], root: Path) -> list[str]:
     errors: list[str] = []
     for path in files:
+        reject_linked_path(root, path)
         suffix = path.suffix.lower()
         if suffix not in TEXT_SUFFIXES:
             continue
@@ -381,7 +491,7 @@ def validate_source(files: list[Path], missing: list[str]) -> list[str]:
 
 
 def validate_snapshot(output_dir: Path) -> list[str]:
-    snapshot_files = [path for path in output_dir.rglob("*") if path.is_file()]
+    snapshot_files = _snapshot_files(output_dir)
     errors = scan_text_files(snapshot_files, output_dir)
     for required in (
         BUILD_RECEIPT_NAME,
@@ -404,8 +514,12 @@ def main() -> int:
     if build_code and not BUILD_CODE_PATTERN.fullmatch(build_code):
         print("Release snapshot build code is invalid.", file=sys.stderr)
         return 1
-    files, missing = iter_manifest_files()
-    source_errors = validate_source(files, missing)
+    try:
+        files, missing = iter_manifest_files()
+        source_errors = validate_source(files, missing)
+    except (OSError, ValueError) as exc:
+        print(f"Release snapshot validation failed: {exc}", file=sys.stderr)
+        return 1
     if source_errors:
         print("Release snapshot validation failed:", file=sys.stderr)
         for error in source_errors:
@@ -414,16 +528,21 @@ def main() -> int:
     if args.check:
         print(f"Release snapshot check passed for {len(files)} files.")
         return 0
-    copy_snapshot(files, args.output.resolve(), args.force)
-    receipt = write_build_receipt(args.output.resolve(), files, build_code)
-    snapshot_errors = validate_snapshot(args.output.resolve())
+    output_dir = Path(os.path.abspath(args.output))
+    try:
+        copy_snapshot(files, output_dir, args.force)
+        receipt = write_build_receipt(output_dir, files, build_code)
+        snapshot_errors = validate_snapshot(output_dir)
+    except (OSError, ValueError) as exc:
+        print(f"Release snapshot creation failed: {exc}", file=sys.stderr)
+        return 1
     if snapshot_errors:
         print("Copied snapshot failed validation:", file=sys.stderr)
         for error in snapshot_errors:
             print(f"- {error}", file=sys.stderr)
         return 1
     print(
-        f"Release snapshot copied to {args.output.resolve()} "
+        f"Release snapshot copied to {output_dir} "
         f"({len(files)} files, build={receipt['build_code'] or 'unassigned'}, "
         f"digest={receipt['snapshot_digest']})."
     )

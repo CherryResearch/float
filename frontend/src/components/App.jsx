@@ -1,6 +1,7 @@
 import React, { useState, useContext, useEffect, useMemo, useRef, useCallback } from "react";
 import {
   BrowserRouter as Router,
+  Navigate,
   Routes,
   Route,
   useLocation,
@@ -11,8 +12,10 @@ import Chat from "./Chat";
 import HistorySidebar from "./HistorySidebar";
 import AgentConsole from "./AgentConsole";
 import Settings from "./Settings";
-import Visualization from "./Visualization";
 import KnowledgeViewer from "./KnowledgeViewer";
+import { MemoryReviewDialog } from "./MemoryConsolidationPanel";
+import useMemoryReviewRoute from "../hooks/useMemoryReviewRoute";
+import usePrivateHistoryAnswer from "../hooks/usePrivateHistoryAnswer";
 import WriteHistoryPage from "./WriteHistoryPage";
 import "../styles/App.css";
 import { GlobalContext } from "../main";
@@ -29,9 +32,15 @@ import {
   TOOL_CONTINUATION_ATTEMPT_RESET_EVENT,
   buildToolContinuationLockKey,
   buildToolContinuationSignature,
+  failedToolContinuationAttempt,
   hasMatchingToolContinuationSignature,
+  isFinalToolContinuation,
+  markToolContinuationDeliveryFailed,
   releaseToolContinuationLock,
+  shouldApplyToolContinuationResponse,
+  toolContinuationResponseMetadata,
 } from "../utils/toolContinuations";
+import { postToolContinuation } from "../utils/chatResponseRecovery";
 import { normalizeToolReviewTarget } from "../utils/toolReviewActions";
 import {
   appendToolContinuationPhase,
@@ -41,6 +50,7 @@ import { resolveRequestModelForMode } from "../utils/modelUtils";
 import { handleUnifiedPress } from "../utils/pointerInteractions";
 import {
   CHAT_WINDOW_STORAGE_KEY,
+  getSidebarWidthBounds,
   parseStoredChatWindowWidth,
 } from "../utils/chatWindowSizing";
 import { thinkingPayloadForMode } from "../utils/reasoningEffort";
@@ -454,13 +464,17 @@ export const appendAgentEvent = (events, event) => {
   }
   if (event.type === "thought") {
     const last = list[list.length - 1];
-    const sameMessage = eventsShareMessageScope(last, event, { type: "thought" });
-    if (sameMessage) {
+    // System receipts also arrive as thoughts. An agent id alone doesn't identify a generation.
+    const sameRequest = !last?.request_id || !event.request_id || last.request_id === event.request_id;
+    const hasStreamScope = collectEventMessageScopeIds(event).length > 0 ||
+      (Number.isInteger(last?.offset) && Number.isInteger(event.offset) && event.offset > last.offset);
+    if (hasStreamScope && sameRequest && eventsShareMessageScope(last, event, { type: "thought" })) {
       const combined = collapseTokenizedLines(
         `${last.content || ""}${event.content || ""}`,
       );
       list[list.length - 1] = {
         ...last,
+        ...(Number.isInteger(event.offset) ? { offset: event.offset } : {}),
         content: combined,
         timestamp: event.timestamp || last.timestamp,
       };
@@ -756,13 +770,14 @@ const normalizeSyncReviewSummary = (raw) => {
 
 const buildSyncReviewsFromSnapshot = (payload) => {
   const raw = payload && typeof payload === "object" ? payload : {};
+  const inbox = raw.inbox_recent ?? raw.recent;
+  const recent = (Array.isArray(inbox) ? inbox : []).map(normalizeSyncReviewSummary).filter(Boolean);
   return {
     pending: (Array.isArray(raw.pending) ? raw.pending : [])
       .map(normalizeSyncReviewSummary)
       .filter(Boolean),
-    recent: (Array.isArray(raw.recent) ? raw.recent : [])
-      .map(normalizeSyncReviewSummary)
-      .filter(Boolean),
+    recent,
+    recentIds: Array.isArray(raw.inbox_recent_ids) ? raw.inbox_recent_ids : recent.map((review) => review.id),
   };
 };
 
@@ -780,8 +795,11 @@ const isCompactMobileViewport = (width, height) => {
 };
 
 const AppContent = () => {
+  const memoryReview = useMemoryReviewRoute();
   const globalContext = useContext(GlobalContext);
   const state = globalContext?.state || EMPTY_GLOBAL_STATE;
+  const { answer: privateAnswer, receiveFor: receivePrivateAnswer, dismiss: dismissPrivateAnswer } =
+    usePrivateHistoryAnswer(state.sessionId);
   const setState =
     typeof globalContext?.setState === "function"
       ? globalContext.setState
@@ -790,8 +808,16 @@ const AppContent = () => {
   const navigate = useNavigate();
   const [consoleEvents, setConsoleEvents] = useState([]);
   const [agentState, setAgentState] = useState({ byId: {}, order: [] });
+  const [memoryJob, setMemoryJob] = useState(null);
+  const memorySnapshotRequest = useRef(0);
   const [actionHistory, setActionHistory] = useState([]);
   const [syncReviews, setSyncReviews] = useState({ pending: [], recent: [] });
+  const syncReviewRequest = useRef(0);
+  const updateSyncReviews = useCallback((snapshot) => {
+    // Ignore in-flight console snapshots that predate this dismissal.
+    syncReviewRequest.current += 1;
+    setSyncReviews(buildSyncReviewsFromSnapshot(snapshot));
+  }, []);
   const [subchatLinksByMessage, setSubchatLinksByMessage] = useState({});
   const [parentConversationLink, setParentConversationLink] = useState(null);
   const [agentsLoading, setAgentsLoading] = useState(false);
@@ -832,20 +858,20 @@ const AppContent = () => {
     if (typeof document === "undefined") return;
     const root = document.documentElement;
     const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
-    const loadWidth = (storageKey, cssVar) => {
+    const loadWidth = (storageKey, side) => {
       try {
         const raw = localStorage.getItem(storageKey);
         const parsed = raw ? parseFloat(raw) : NaN;
         if (!Number.isFinite(parsed)) return;
-        const maxWidth = Math.max(220, Math.min(520, window.innerWidth - 160));
-        const next = clamp(parsed, 220, maxWidth);
-        root.style.setProperty(cssVar, `${next}px`);
+        const { minWidth, maxWidth } = getSidebarWidthBounds(side, window.innerWidth);
+        const next = clamp(parsed, minWidth, maxWidth);
+        root.style.setProperty(`--sidebar-width-${side}`, `${next}px`);
       } catch (err) {
         void err;
       }
     };
-    loadWidth("sidebarWidthLeft", "--sidebar-width-left");
-    loadWidth("sidebarWidthRight", "--sidebar-width-right");
+    loadWidth("sidebarWidthLeft", "left");
+    loadWidth("sidebarWidthRight", "right");
     try {
       const parsed = parseStoredChatWindowWidth(
         localStorage.getItem(CHAT_WINDOW_STORAGE_KEY),
@@ -993,8 +1019,8 @@ const AppContent = () => {
   }, []);
 
   const agentList = useMemo(
-    () => agentState.order.map((id) => agentState.byId[id]).filter(Boolean),
-    [agentState],
+    () => [memoryJob, ...agentState.order.map((id) => agentState.byId[id])].filter(Boolean),
+    [agentState, memoryJob],
   );
 
   const pushAgentEvent = useCallback(
@@ -1083,24 +1109,47 @@ const AppContent = () => {
     [navigate, setState],
   );
 
+  const updateMemorySnapshot = useCallback((agents, request) => {
+    if (request !== memorySnapshotRequest.current) return;
+    const job = agents.find((agent) => agent.provenance?.kind === "memory_consolidation");
+    setMemoryJob(job ? buildAgentStateFromSnapshot([job]).byId[job.id] : null);
+  }, []);
+
+  const refreshMemoryJob = useCallback(async () => {
+    if (!backendReady) return;
+    const request = ++memorySnapshotRequest.current;
+    try {
+      const res = await axios.get("/api/agents/console", { params: { memory_review_only: true } });
+      updateMemorySnapshot(res.data?.agents || [], request);
+    } catch {
+      // The next connection or manual console refresh will read the durable job.
+    }
+  }, [backendReady, updateMemorySnapshot]);
+
   const fetchAgentSnapshot = useCallback(async () => {
     if (!backendReady) return;
+    const request = ++memorySnapshotRequest.current;
     setAgentsLoading(true);
+    const syncRequest = ++syncReviewRequest.current;
     try {
       const res = await axios.get("/api/agents/console");
-      const snapshot = buildAgentStateFromSnapshot(res.data?.agents || [], {
-        includeContent: false,
-      });
+      const agents = res.data?.agents || [];
+      updateMemorySnapshot(agents, request);
+      const snapshot = buildAgentStateFromSnapshot(
+        agents.filter((agent) => agent.provenance?.kind !== "memory_consolidation"),
+      );
       setAgentState(snapshot);
       setActionHistory(buildActionHistoryFromSnapshot(res.data?.actions || []));
-      setSyncReviews(buildSyncReviewsFromSnapshot(res.data?.sync_reviews));
+      if (syncRequest === syncReviewRequest.current) {
+        setSyncReviews(buildSyncReviewsFromSnapshot(res.data?.sync_reviews));
+      }
       void refreshSubchatLinks();
     } catch (err) {
       console.error("Failed to load agent console snapshot", err);
     } finally {
       setAgentsLoading(false);
     }
-  }, [backendReady, refreshSubchatLinks]);
+  }, [backendReady, refreshSubchatLinks, updateMemorySnapshot]);
 
   const toggleLeft = () => {
     setLeftOpen((o) => {
@@ -1212,6 +1261,7 @@ const AppContent = () => {
     const attachHandlers = (sock) => {
       sock.onopen = () => {
         if (cancelled) return;
+        void refreshMemoryJob();
         attempts = 0;
         setState((prev) => ({
           ...prev,
@@ -1231,6 +1281,10 @@ const AppContent = () => {
         }
         try {
           const payload = JSON.parse(e.data);
+          if (payload?.type === "agent_console_refresh") {
+            if (!cancelled) void refreshMemoryJob();
+            return;
+          }
           const actionEvent =
             payload && payload.type === "action" ? normalizeActionSummary(payload) : null;
           const currentState = stateRef.current;
@@ -1377,7 +1431,11 @@ const AppContent = () => {
             });
           }
 
-          if (event.type === "tool" && approvalLevelRef.current === "auto") {
+          if (
+            event.type === "tool" &&
+            approvalLevelRef.current === "auto" &&
+            event.manual_review_required !== true
+          ) {
             const toolStatus = String(event.status || "").toLowerCase();
             const rawToolId = event.id ?? event.request_id ?? null;
             const toolId =
@@ -1523,6 +1581,12 @@ const AppContent = () => {
             const startAutoContinueIfReady = () => {
               if (!messageId || !sessionId) return;
               if (autoContinuingMessageIdsRef.current.has(messageId)) return;
+              const currentMessage = Array.isArray(stateRef.current?.conversation)
+                ? stateRef.current.conversation.find((msg) => msg && msg.id === messageId)
+                : null;
+              if (isFinalToolContinuation(currentMessage?.metadata) ||
+                currentMessage?.metadata?.tool_continuation_delivery_failed ||
+                failedToolContinuationAttempt(currentMessage?.metadata)) return;
               const batch = computeAutoContinueBatch();
               if (!batch) return;
 
@@ -1536,9 +1600,6 @@ const AppContent = () => {
                 autoContinuationSignaturesByMessageRef.current.get(messageId) || new Set();
               const startsResetAttempt =
                 resetContinuationAttemptMessageIdsRef.current.delete(messageId);
-              const currentMessage = Array.isArray(stateRef.current?.conversation)
-                ? stateRef.current.conversation.find((msg) => msg && msg.id === messageId)
-                : null;
               const alreadyContinued =
                 !startsResetAttempt &&
                 (Boolean(
@@ -1598,22 +1659,27 @@ const AppContent = () => {
                 localModel: localModelRef.current,
               });
 
-              axios
-                .post("/api/chat/continue", {
-                  session_id: sessionId,
-                  message_id: messageId,
-                  model,
-                  mode,
-                  tools: toolPayload,
-                  ...thinkingPayload,
-                  ...outputTokensPayload,
-                })
-                .then((res) => {
-                  const aiContinuation = res.data?.message || "";
-                  const continuationThought = res.data?.thought || "";
-                  const md = res.data?.metadata || {};
-                  const returnedTools = Array.isArray(res.data?.tools_used)
-                    ? res.data.tools_used
+              const showPrivateAnswer = receivePrivateAnswer(sessionId, messageId);
+              let receivedFinalAnswer = false;
+              let continuationFailed = false;
+              postToolContinuation({
+                session_id: sessionId,
+                message_id: messageId,
+                model,
+                mode,
+                tools: toolPayload,
+                ...thinkingPayload,
+                ...outputTokensPayload,
+              }, currentMessage?.metadata)
+                .then((data) => {
+                  showPrivateAnswer(data?.private_memory_answer);
+                  const aiContinuation = data?.message || "";
+                  const continuationThought = data?.thought || "";
+                  const md = toolContinuationResponseMetadata(data?.metadata || {});
+                  receivedFinalAnswer = isFinalToolContinuation(md);
+                  continuationFailed = md.status === "error" || Boolean(failedToolContinuationAttempt(md));
+                  const returnedTools = Array.isArray(data?.tools_used)
+                    ? data.tools_used
                     : [];
                   setState((prev) => {
                     if (prev.sessionId !== sessionId) return prev;
@@ -1622,6 +1688,7 @@ const AppContent = () => {
                       : [];
                     const mIdx = updated.findIndex((m) => m && m.id === messageId);
                     if (mIdx === -1) return prev;
+                    if (!shouldApplyToolContinuationResponse(updated[mIdx]?.metadata, md, currentMessage?.metadata)) return prev;
                     if (mIdx !== -1) {
                       const existingText = updated[mIdx]?.text || "";
                       const joined = mergeContinuationText(
@@ -1667,6 +1734,7 @@ const AppContent = () => {
                       const nextMetadataBase = {
                         ...(updated[mIdx]?.metadata || {}),
                         ...(md || {}),
+                        tool_continuation_delivery_failed: false,
                         ...(Object.prototype.hasOwnProperty.call(
                           md && typeof md === "object" ? md : {},
                           "tool_response_pending",
@@ -1759,15 +1827,16 @@ const AppContent = () => {
                   consumeAutoContinueBatch(messageId, readyIds);
                 })
                 .catch((err) => {
+                  continuationFailed = true;
                   console.error("Auto-continue failed", err);
-                  readyIds.forEach((id) => autoContinuedToolIdsRef.current.delete(id));
+                  setState((prev) => markToolContinuationDeliveryFailed(prev, sessionId, messageId, currentMessage?.metadata || {}));
                 })
                 .finally(() => {
                   if (continuationLockAcquired) {
                     releaseToolContinuationLock(continuationLockKey);
                   }
                   autoContinuingMessageIdsRef.current.delete(messageId);
-                  startAutoContinueIfReady();
+                  if (!receivedFinalAnswer && !continuationFailed) startAutoContinueIfReady();
                 });
             };
 
@@ -1857,7 +1926,7 @@ const AppContent = () => {
         void err;
       }
     };
-  }, [streamThoughts, setState, pushAgentEvent, state.sessionId]);
+  }, [streamThoughts, setState, pushAgentEvent, state.sessionId, refreshMemoryJob, receivePrivateAnswer]);
 
   useEffect(() => {
     const handleResize = () => {
@@ -1991,6 +2060,7 @@ const AppContent = () => {
   return (
     <div
       className="app-container"
+      onClickCapture={memoryReview.handleReviewLink}
       data-left-open={leftOpen ? "true" : "false"}
       data-right-open={rightOpen ? "true" : "false"}
     >
@@ -2019,6 +2089,9 @@ const AppContent = () => {
                 path="/"
                 element={
                   <Chat
+                    privateAnswer={privateAnswer}
+                    receivePrivateAnswer={receivePrivateAnswer}
+                    dismissPrivateAnswer={dismissPrivateAnswer}
                     thoughts={consoleEvents}
                     activeMessageId={activeMessageId}
                     setActiveMessageId={setActiveMessageId}
@@ -2043,15 +2116,20 @@ const AppContent = () => {
                   />
                 }
               />
-              <Route path="/visualization" element={<Visualization />} />
-              <Route path="/knowledge" element={<KnowledgeViewer />} />
+              <Route path="/visualization" element={<Navigate to="/knowledge?tab=visualizations" replace />} />
+              <Route path="/knowledge" element={<KnowledgeViewer
+                onOpenReview={memoryReview.openReview} onReturnToReview={memoryReview.returnToReview}
+              />} />
               {state.devMode && <Route path="/dev" element={<DevPanel />} />}
               <Route path="*" element={<NotFound />} />
             </Routes>
           </ErrorBoundary>
         </div>
       </div>
+      <MemoryReviewDialog open={memoryReview.open} onClose={memoryReview.closeReview}
+        onSelectSource={memoryReview.selectSource} />
       <AgentConsole
+        receivePrivateAnswer={receivePrivateAnswer}
         focus={consoleFocus}
         collapsed={!rightOpen}
         onToggle={toggleRight}
@@ -2096,6 +2174,7 @@ const AppContent = () => {
         onRefreshAgents={fetchAgentSnapshot}
         actions={actionHistory}
         syncReviews={syncReviews}
+        onSyncReviewsChanged={updateSyncReviews}
       />
       {!rightOpen && (
         <button

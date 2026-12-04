@@ -187,6 +187,8 @@ def test_release_snapshot_writes_separate_build_receipt(tmp_path, monkeypatch):
     output.mkdir()
     monkeypatch.setattr(create_release_snapshot, "REPO_ROOT", repo)
     monkeypatch.setenv("FLOAT_SOURCE_REVISION", "revision-1")
+    copied_source = output / "main.py"
+    copied_source.write_bytes(source.read_bytes())
 
     receipt = create_release_snapshot.write_build_receipt(
         output,
@@ -197,7 +199,9 @@ def test_release_snapshot_writes_separate_build_receipt(tmp_path, monkeypatch):
     assert receipt["release_version"] == "0.1.0a1"
     assert receipt["build_code"] == "b2026.07.15.1"
     assert receipt["source_revision"] == "revision-1"
-    assert len(str(receipt["snapshot_digest"])) == 64
+    assert receipt["snapshot_digest"] == create_release_snapshot.snapshot_digest(
+        [copied_source], root=output
+    )
     saved = json.loads(
         (output / create_release_snapshot.BUILD_RECEIPT_NAME).read_text(
             encoding="utf-8"

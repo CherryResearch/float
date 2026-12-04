@@ -268,12 +268,14 @@ def test_persist_builds_snapshot_after_acquiring_lock(tmp_path, monkeypatch):
         def __exit__(self, exc_type, exc, traceback):
             return False
 
-    def fake_save(snapshot, _path):
+    def fake_save(snapshot, _path, **_kwargs):
         saved_snapshots.append(copy.deepcopy(snapshot))
 
     def write_memory(key, value):
         try:
-            manager.upsert_item(key, value)
+            # Exercise snapshot timing independently of serialized source edits.
+            manager.store[key] = {"value": value}
+            manager._persist()
         except Exception as exc:  # pragma: no cover - asserted below
             errors.append(exc)
 
@@ -408,6 +410,41 @@ def test_recall_returns_suggestions_when_ambiguous(memory_manager):
     assert result.get("error") == "not_found"
     assert "alpha_one" in result.get("suggestions", [])
     assert "alpha_two" in result.get("suggestions", [])
+
+
+@pytest.mark.parametrize(
+    "question", ["What do you remember?", "what do u remember", "recent", ""]
+)
+def test_overview_returns_citable_recent_notes_in_one_call(
+    tmp_path, monkeypatch, question
+):
+    memory_manager = MemoryManager(
+        {"memory_store_path": str(tmp_path / "memory.sqlite3")}
+    )
+    monkeypatch.setattr(memory_tools, "_MANAGER", memory_manager)
+    memory_manager.upsert_item("bike", "The bicycle is in locker nine.")
+    memory_manager.upsert_item("old", "Archived wording")
+    memory_manager.archive_item("old", True)
+    memory_manager.upsert_item("unlisted", "Excluded wording")
+    memory_manager.store["unlisted"]["rag_excluded"] = True
+    memory_manager.upsert_item("credential", "private wording", sensitivity="secret")
+    monkeypatch.setattr(
+        memory_tools,
+        "get_rag_service",
+        lambda **kw: pytest.fail("Overview embedded a query"),
+    )
+    args = {"query": question}
+    result = memory_tools.recall(
+        user="alice", signature=generate_signature("alice", "recall", args), **args
+    )
+    assert result["matches"] == [
+        {
+            "key": "bike",
+            "source_ref": {"key": "bike"},
+            "match": "recent",
+            "snippet": "The bicycle is in locker nine.",
+        }
+    ]
 
 
 def test_recall_returns_recent_keys_when_missing(memory_manager):

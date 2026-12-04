@@ -223,6 +223,41 @@ describe("HistorySidebar", () => {
     ]);
   });
 
+  it("keeps the new chat's title when the previous session's list finishes loading", async () => {
+    let finishList;
+    const initialList = new Promise((resolve) => { finishList = resolve; });
+    const defaultGet = axiosMocks.get.getMockImplementation();
+    const list = vi.fn(defaultGet).mockReturnValueOnce(initialList);
+    axiosMocks.get.mockImplementation((url) =>
+      url === "/api/conversations" ? list(url) : defaultGet(url),
+    );
+
+    function StatefulSidebar() {
+      const [state, setState] = React.useState(baseGlobalState);
+      return (
+        <GlobalContext.Provider value={{ state, setState }}>
+          <output aria-label="Current chat name">{state.sessionName}</output>
+          <HistorySidebar collapsed={false} onToggle={() => {}} />
+        </GlobalContext.Provider>
+      );
+    }
+    render(<MemoryRouter><StatefulSidebar /></MemoryRouter>);
+    expect(list).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /^new chat$/i }));
+    const currentName = screen.getByLabelText("Current chat name");
+    const newName = currentName.textContent;
+    expect(newName).not.toBe(baseGlobalState.sessionName);
+
+    await act(async () => {
+      finishList({
+        data: {
+          conversations: [{ name: baseGlobalState.sessionId, display_name: "Previous chat title" }],
+        },
+      });
+    });
+    expect(currentName.textContent).toBe(newName);
+  });
+
   it("clears carried-over history when starting a new chat", async () => {
     const setState = vi.fn();
     renderWithGlobalState(

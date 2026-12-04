@@ -415,12 +415,15 @@ def coerce_epoch_seconds(value: Any) -> Optional[float]:
 def event_start_time(event: JsonDict) -> Optional[float]:
     """Resolve the first occurrence timestamp for a stored calendar event."""
 
-    return (
-        coerce_epoch_seconds(event.get("start_time"))
-        or coerce_epoch_seconds(event.get("start"))
-        or coerce_epoch_seconds((event.get("start") or {}).get("dateTime"))
-        or coerce_epoch_seconds((event.get("start") or {}).get("date"))
-    )
+    start = coerce_epoch_seconds(event.get("start_time"))
+    if start is not None:
+        return start
+    legacy = event.get("start")
+    start = coerce_epoch_seconds(legacy)
+    if start is None and isinstance(legacy, dict):
+        # Older structured records may have a usable date alongside a bad dateTime.
+        return coerce_epoch_seconds(legacy.get("date"))
+    return start
 
 
 def _event_timezone(event: JsonDict) -> ZoneInfo:

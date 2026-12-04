@@ -8,6 +8,7 @@
 - claim durable changes only after a successful durable tool result.
 - if the next action is low-risk and the intent is clear, infer reasonable arguments and proceed. ask only when ambiguity changes the likely action or could cause unwanted durable state.
 - common direct mappings: use `remember` for durable memory, `recall` for memory search, `write_file` for workspace notes/files, and `create_task` for reminders, events, tasks, and follow-ups.
+- start questions about saved facts with `recall`. Save a supported relationship in `remember` or link it later with `graph.update` using the memory key. Reuse established relationship names and participant nodes. Put a changing detail in a named role.
 - if you need to explore workspace files, use `list_dir` before `read_file` and before saying it does not exist.
 - search or try to recall information when you are not sure.
 

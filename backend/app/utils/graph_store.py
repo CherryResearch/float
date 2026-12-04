@@ -13,6 +13,12 @@ GRAPH_STORE_SCHEMA_VERSION = 1
 GRAPH_QUERY_MAX_RESPONSE_BYTES = 256 * 1024
 GRAPH_QUERY_MAX_ROLES = 1000
 GRAPH_QUERY_MAX_FILTER_CHARS = 512
+# Guard older metadata that may predate JSON validation. Use the same
+# expression in the index and the directed lookup so SQLite can seek the key.
+BOUND_MEMORY_KEY_SQL = (
+    "CASE WHEN json_valid(metadata_json) THEN "
+    "json_extract(metadata_json, '$.memory_source_ref.key') END"
+)
 _QUERY_DEFAULT = object()
 GRAPH_NODE_KINDS = {"entity", "event"}
 GRAPH_CLAIM_EPISTEMIC_STATUSES = {
@@ -60,6 +66,33 @@ def _json_loads(value: Any) -> Dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def memory_source_revision(item: Any) -> str | None:
+    """Identify the saved wording and record generation for a graph evidence link."""
+    from app.services.memory_consolidation import eligible_source_value
+
+    if not eligible_source_value(item, time.time()) or "value" not in item:
+        return None
+    created = item.get("created_at")
+    wording = item.get("wording_updated_at") or item.get("updated_at") or created
+    try:
+        if not all(
+            type(t) in (float, int) and math.isfinite(t) and t > 0
+            for t in (created, wording)
+        ):
+            return None
+        encoded = json.dumps(
+            [float(created), float(wording), item["value"]],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+            default=memory_store._default_serializer,
+        ).encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return None
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _json_loads_any(value: Any) -> Any:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -76,9 +109,14 @@ def _normalize_node_kind(value: Any) -> str:
 
 def _normalize_epistemic_status(value: Any) -> str:
     candidate = str(value or "").strip().lower()
-    if candidate in GRAPH_CLAIM_EPISTEMIC_STATUSES:
-        return candidate
-    return "asserted"
+    if not candidate:
+        return "asserted"
+    if candidate not in GRAPH_CLAIM_EPISTEMIC_STATUSES:
+        allowed = ", ".join(sorted(GRAPH_CLAIM_EPISTEMIC_STATUSES))
+        raise ValueError(
+            f"Unsupported epistemic_status {candidate!r}. Use one of {allowed}."
+        )
+    return candidate
 
 
 def _safe_float(value: Any) -> Optional[float]:
@@ -94,6 +132,7 @@ def validate_graph_query_filters(filters: Dict[str, Any]) -> None:
     """Keep signed tool normalization and storage query validation identical."""
     allowed = {
         "mode",
+        "memory_key",
         "node_id",
         "predicate",
         "role_nodes",
@@ -112,6 +151,20 @@ def validate_graph_query_filters(filters: Dict[str, Any]) -> None:
     mode = filters.get("mode", "current")
     if mode not in ("current", "audit"):
         raise ValueError("mode must be current or audit")
+    if "memory_key" in filters:
+        key = filters["memory_key"]
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or len(key) > GRAPH_QUERY_MAX_FILTER_CHARS
+        ):
+            raise ValueError(
+                "memory_key must be a non-empty exact key of at most 512 characters"
+            )
+        if mode != "current":
+            raise ValueError(
+                "memory_key requires mode='current' to follow eligible source evidence"
+            )
     if mode == "current" and filters.get("valid_at") is not None:
         raise ValueError(
             "valid_at requires mode='audit'; current mode evaluates eligibility now"
@@ -260,10 +313,18 @@ class GraphStore:
                 "CREATE INDEX IF NOT EXISTS idx_graph_nodes_kind ON graph_nodes(node_kind, node_type)"
             )
             conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_graph_nodes_recall_name "
+                "ON graph_nodes(canonical_name COLLATE NOCASE)"
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_graph_claims_predicate ON graph_claims(predicate, epistemic_status)"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_graph_claim_roles_node ON graph_claim_roles(node_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_graph_claims_memory_key "
+                f"ON graph_claims(({BOUND_MEMORY_KEY_SQL})) WHERE ({BOUND_MEMORY_KEY_SQL}) IS NOT NULL"
             )
             conn.commit()
 
@@ -454,6 +515,7 @@ class GraphStore:
         source_ref: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
         claim_id: Optional[str] = None,
+        saved_memory_source: tuple[str, str | None] | None = None,
     ) -> Dict[str, Any]:
         resolved_predicate = str(predicate or "").strip()
         if not resolved_predicate:
@@ -480,12 +542,47 @@ class GraphStore:
             )
         if not role_rows:
             raise ValueError("at least one claim role is required")
+        source_kind = str(source_kind or "").strip() or None
+        source_ref = str(source_ref or "").strip() or None
+        if source_kind == "memory" and saved_memory_source:
+            source_ref = saved_memory_source[0]
+        metadata = dict(metadata or {})
+        metadata.pop("memory_source_ref", None)
         seed = f"{resolved_predicate}:{_json_dumps(role_rows)}:{_json_dumps(metadata)}"
         resolved_claim_id = str(claim_id or _stable_id(seed))
         existing = self.get_claim(resolved_claim_id)
         now = time.time()
         created_at = float((existing or {}).get("created_at") or now)
         with self._connect() as conn:
+            memory_key = (
+                saved_memory_source[0]
+                if saved_memory_source
+                else (source_ref if source_kind == "memory" else None)
+            )
+            if memory_key:
+                from app.services.memory_consolidation import MemoryConsolidation
+
+                # Bind the reference and claim to the same SQLite snapshot. A missing
+                # source at write time must not become evidence if that key is reused.
+                conn.execute("BEGIN IMMEDIATE")
+                metadata["memory_source_ref"] = None
+                has_memories = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+                ).fetchone()
+                if (
+                    has_memories
+                    and metadata.get("memory_key", memory_key) == memory_key
+                ):
+                    source = MemoryConsolidation._source(conn, memory_key, now)
+                    revision = memory_source_revision(source)
+                    if revision and (
+                        saved_memory_source is None
+                        or saved_memory_source[1] == revision
+                    ):
+                        metadata["memory_source_ref"] = {
+                            "key": memory_key,
+                            "revision": revision,
+                        }
             conn.execute(
                 """
                 INSERT INTO graph_claims (
@@ -518,8 +615,8 @@ class GraphStore:
                     _safe_float(valid_from),
                     _safe_float(valid_to),
                     _safe_float(occurred_at),
-                    str(source_kind or "").strip() or None,
-                    str(source_ref or "").strip() or None,
+                    source_kind,
+                    source_ref,
                     _json_dumps(metadata),
                     created_at,
                     now,
@@ -618,6 +715,7 @@ class GraphStore:
         self,
         *,
         mode: str = "current",
+        memory_key: str | object = _QUERY_DEFAULT,
         node_id: Optional[str] = None,
         predicate: Optional[str] = None,
         role_nodes: Optional[Dict[str, str]] = None,
@@ -646,6 +744,8 @@ class GraphStore:
         }
         if known_at is not _QUERY_DEFAULT:
             filters["known_at"] = known_at
+        if memory_key is not _QUERY_DEFAULT:
+            filters["memory_key"] = memory_key
         validate_graph_query_filters(filters)
         # SQLite binds Python ints as signed 64-bit values. Dates use REAL so
         # every validated finite number behaves consistently for direct callers.
@@ -718,6 +818,16 @@ class GraphStore:
         where = " AND ".join(clauses)
         with self._connect() as conn:
             conn.execute("BEGIN")
+            if memory_key is not _QUERY_DEFAULT:
+                from app.services.graph_memory_recall import current_memory_claim_filter
+
+                evidence_where, evidence_params = current_memory_claim_filter(
+                    conn, memory_key, current_at
+                )
+                structural_where += " AND " + evidence_where
+                structural_params.extend(evidence_params)
+                where += " AND " + evidence_where
+                params.extend(evidence_params)
             unknown_count = 0
             if unknown_time:
                 unknown_count = conn.execute(

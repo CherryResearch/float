@@ -1,3 +1,10 @@
+import {
+  isLocalRuntimeEntry,
+  resolveConfiguredLocalModel,
+  resolveRequestModelForMode,
+  resolveServerRuntimeModel,
+} from "./modelUtils";
+
 export const MAX_CUSTOM_OUTPUT_TOKENS = 2_000_000;
 
 export const OUTPUT_TOKEN_PRESETS = Object.freeze([
@@ -46,10 +53,16 @@ export const outputTokenPayload = (mode, customValue) => {
   return limit ? { max_output_tokens: limit } : {};
 };
 
+const reportedTokens = (value) => {
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  const tokens = Number(value);
+  return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : null;
+};
+
 const capabilityNumber = (entry, ...keys) => {
   if (!entry || typeof entry !== "object") return null;
   for (const key of keys) {
-    const parsed = positiveInteger(entry[key]);
+    const parsed = reportedTokens(entry[key]);
     if (parsed) return parsed;
   }
   return null;
@@ -84,13 +97,53 @@ export const resolveModelCapabilities = (entries, modelId) => {
       "max_completion_tokens",
       "output_token_limit",
     ),
+    contextWindowSource: String(entry.context_window_source || "").trim(),
     source: String(entry.source || entry.inventory_source || "").trim(),
     kind: String(entry.kind || "").trim(),
   };
 };
 
+export const resolveRuntimeContextWindow = (state, { serverRuntime, providerRuntime } = {}) => {
+  const mode = state.backendMode || "api";
+  let tokens = null;
+  let source = "";
+  if (mode === "local") {
+    const localModel = resolveConfiguredLocalModel(state);
+    if (isLocalRuntimeEntry(localModel)) {
+      if (
+        providerRuntime?.provider === localModel &&
+        providerRuntime.model_loaded &&
+        !providerRuntime.model_state_stale
+      ) {
+        tokens = reportedTokens(providerRuntime.context_length);
+        source = "Loaded provider model";
+      }
+    } else if (localModel) {
+      tokens = reportedTokens(state.maxContextLength);
+      source = "Local tokenizer setting";
+    }
+  } else {
+    const model = mode === "server"
+      ? resolveServerRuntimeModel(
+          resolveRequestModelForMode(state),
+          serverRuntime?.loaded_model,
+          serverRuntime?.models,
+        )
+      : state.apiModel;
+    const entries = mode === "server"
+      ? serverRuntime?.model_details ?? state.serverModelDetails
+      : state.apiModelCatalog;
+    const capabilities = resolveModelCapabilities(entries, model);
+    tokens = capabilities?.maxContextLength ?? null;
+    source = capabilities?.contextWindowSource === "openai_model_spec"
+      ? "OpenAI model specification"
+      : "Model inventory";
+  }
+  return { tokens, source: tokens ? source : "" };
+};
+
 export const formatTokenLimit = (value) => {
-  const parsed = positiveInteger(value);
+  const parsed = reportedTokens(value);
   if (!parsed) return "not reported";
   if (parsed >= 1048576 && parsed % 1048576 === 0) {
     return `${parsed / 1048576}M`;

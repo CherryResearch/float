@@ -1,3 +1,4 @@
+import asyncio
 import sys
 from pathlib import Path
 
@@ -45,7 +46,7 @@ def test_openai_models_route_uses_ttl_cache(monkeypatch):
         def json(self):
             return {
                 "data": [
-                    {"id": "gpt-5.4"},
+                    {"id": "gpt-5.4", "context_window": 150000},
                     {"id": "gpt-5.4-pro"},
                     {"id": "gpt-4.1-mini"},
                     {"id": "gpt-5.4"},
@@ -66,6 +67,9 @@ def test_openai_models_route_uses_ttl_cache(monkeypatch):
     call_urls = []
 
     def fake_get(url, headers=None, timeout=None):
+        # A slow inventory fetch must leave the request loop free for other routes.
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
         call_urls.append(url)
         return DummyResponse()
 
@@ -87,6 +91,10 @@ def test_openai_models_route_uses_ttl_cache(monkeypatch):
         "deepseek-chat",
     ]
     assert second.json()["models"] == first.json()["models"]
+    for response in (first, second, full):
+        by_id = {entry["id"]: entry for entry in response.json()["catalog"]}
+        assert by_id["gpt-5.4"]["max_context_length"] == 150000
+        assert "max_context_length" not in by_id["gpt-5.4-pro"]
     assert full.json()["models"] == [
         "gpt-5.4",
         "gpt-5.4-pro",
@@ -104,6 +112,40 @@ def test_openai_models_route_uses_ttl_cache(monkeypatch):
         "text-embedding-3-large",
     ]
     assert call_urls == ["https://api.openai.com/v1/models"]
+
+
+def test_context_window_uses_openai_spec_only_for_exact_official_model(monkeypatch):
+    from app.routers import model_catalog
+
+    class Inventory:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "data": [
+                    {"id": "gpt-6.2-sol"},
+                    {"id": "gpt-6.2-astra", "context_window": 64000},
+                    {"id": "gpt-6.2-sol-custom"},
+                ]
+            }
+
+    _clear_model_inventory_cache()
+    monkeypatch.setattr(model_catalog.http_session, "get", lambda *a, **kw: Inventory())
+    client = _make_client()
+    payload = client.get("/api/openai/models").json()
+    official = {row["id"]: row for row in payload["catalog"]}
+    assert official["gpt-6.2-sol"]["max_context_length"] == 1_050_000
+    assert official["gpt-6.2-sol"]["context_window_source"] == "openai_model_spec"
+    assert official["gpt-6.2-astra"]["max_context_length"] == 64000
+    assert "context_window_source" not in official["gpt-6.2-astra"]
+    assert "max_context_length" not in official["gpt-6.2-sol-custom"]
+
+    client.app.state.config["api_url"] = "https://provider.example/v1/responses"
+    payload = client.get("/api/openai/models").json()
+    compatible = {row["id"]: row for row in payload["catalog"]}
+    assert "max_context_length" not in compatible["gpt-6.2-sol"]
+    assert compatible["gpt-6.2-astra"]["max_context_length"] == 64000
 
 
 def test_openai_models_cache_is_keyed_by_provider_config(monkeypatch):

@@ -50,6 +50,13 @@ else:
 SemanticTagsService = sts.SemanticTagsService
 
 
+def test_oversized_sentence_is_split_without_losing_words_or_internal_spacing():
+    chunks = sts.split_into_nuggets("Start here. zero  one\ntwo three four. End.", 3)
+
+    assert chunks == ["Start here.", "zero  one\ntwo", "three four. End."]
+    assert [len(chunk.split()) for chunk in sts.chunk_text("word " * 256)] == [128, 128]
+
+
 def test_generate_tags_happy_path(monkeypatch):
     called = {}
 

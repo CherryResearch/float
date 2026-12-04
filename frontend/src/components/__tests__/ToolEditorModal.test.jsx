@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { useState } from "react";
+import { fireEvent, render, screen } from "@testing-library/react";
 
 vi.mock("../../main", () => {
   const React = require("react");
@@ -14,7 +16,7 @@ vi.mock("../../main", () => {
   };
 });
 
-import { preferredSchemaInputType } from "../ToolArgsForm";
+import ToolArgsForm, { preferredSchemaInputType } from "../ToolArgsForm";
 import { validateArgsAgainstSchema } from "../ToolEditorModal";
 
 const flexibleTaskSchema = {
@@ -28,6 +30,28 @@ const flexibleTaskSchema = {
 };
 
 describe("ToolEditorModal schema validation", () => {
+  it.each([",", "\n"])("preserves the typed string-list separator %j while editing", (separator) => {
+    const schema = {
+      type: "object",
+      properties: { tags: { type: "array", items: { type: "string" } } },
+    };
+    function Editor() {
+      const [args, setArgs] = useState({ tags: ["one"] });
+      return <>
+        <ToolArgsForm schema={schema} value={args} onChange={setArgs} />
+        <output>{JSON.stringify(args.tags)}</output>
+      </>;
+    }
+    render(<Editor />);
+    const field = screen.getByRole("textbox");
+    fireEvent.change(field, { target: { value: field.value + separator } });
+    expect(field.value).toBe(`one${separator}`);
+    fireEvent.change(field, { target: { value: field.value + "two" } });
+    expect(screen.getByRole("status").textContent).toBe('["one","two"]');
+    fireEvent.blur(field);
+    expect(field.value).toBe("one\ntwo");
+  });
+
   it("accepts any declared union type for flexible task times", () => {
     expect(
       validateArgsAgainstSchema(flexibleTaskSchema, {

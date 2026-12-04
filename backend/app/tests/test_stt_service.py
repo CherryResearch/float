@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -120,3 +121,53 @@ def test_local_stt_uses_local_pipeline_without_api_key(monkeypatch, tmp_path):
     assert result.provider == "local"
     assert result.model == "whisper-small"
     assert result.text == "hello from local"
+
+
+def test_local_stt_loads_offline_without_sending_loader_options_to_whisper(
+    monkeypatch, tmp_path
+):
+    from app.services import stt_service
+
+    loads = []
+
+    def generate(audio_path, *, max_new_tokens):
+        assert Path(audio_path).read_bytes() == b"recording"
+        assert max_new_tokens == 8
+        return {"text": "hello"}
+
+    class SpeechPipeline:
+        def __init__(self, **kwargs):
+            # ASR pipelines in Transformers 5 retain extra initialization
+            # arguments as defaults for each model.generate call.
+            self._forward_params = kwargs
+
+        def __call__(self, audio_path):
+            return generate(audio_path, **self._forward_params)
+
+    def make_pipeline(task, *, model, device, local_files_only):
+        loads.append((task, model, device, local_files_only))
+        return SpeechPipeline(local_files_only=local_files_only, max_new_tokens=8)
+
+    monkeypatch.delenv("HUGGINGFACE_HUB_TOKEN", raising=False)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setitem(
+        sys.modules, "transformers", SimpleNamespace(pipeline=make_pipeline)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
+    )
+    monkeypatch.setattr(stt_service, "_PIPELINE_CACHE", {})
+    monkeypatch.setattr(
+        stt_service.app_config, "model_search_dirs", lambda _: [tmp_path]
+    )
+    model_dir = tmp_path / "whisper-fixture"
+    model_dir.mkdir()
+    service = stt_service.STTService()
+    for _ in range(2):
+        result = service.transcribe(
+            b"recording", {"allow_remote_code": False}, model="local:whisper-fixture"
+        )
+        assert result.text == "hello"
+    assert loads == [("automatic-speech-recognition", str(model_dir), -1, True)]

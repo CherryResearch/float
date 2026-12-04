@@ -8,66 +8,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 
-def _install_celery_stub() -> None:
-    if "celery" in sys.modules and "celery.result" in sys.modules:
-        return
-
-    celery_module = types.ModuleType("celery")
-    celery_result_module = types.ModuleType("celery.result")
-
-    class _Signal:
-        def connect(self, func=None, **_kwargs):
-            if func is None:
-
-                def decorator(callback):
-                    return callback
-
-                return decorator
-            return func
-
-    class _Signals:
-        task_prerun = _Signal()
-        task_postrun = _Signal()
-        task_failure = _Signal()
-
-    class _Celery:
-        def __init__(self, *_args, **_kwargs):
-            self.conf = types.SimpleNamespace(beat_schedule={})
-
-        def task(self, func=None, **_kwargs):
-            if func is None:
-
-                def decorator(callback):
-                    return callback
-
-                return decorator
-            return func
-
-    class _AsyncResult:
-        def __init__(self, task_id=None, *_args, **_kwargs):
-            self.id = task_id
-            self.status = "PENDING"
-            self.state = "PENDING"
-            self.result = None
-            self.info = None
-
-    def _chain(*_tasks, **_kwargs):
-        return types.SimpleNamespace(apply_async=lambda: _AsyncResult("stub-chain"))
-
-    celery_module.Celery = _Celery
-    celery_module.signals = _Signals()
-    celery_module.chain = _chain
-    celery_result_module.AsyncResult = _AsyncResult
-    sys.modules["celery"] = celery_module
-    sys.modules["celery.result"] = celery_result_module
-
-
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     backend_dir = Path(__file__).resolve().parents[2]
     if str(backend_dir) not in sys.path:
         sys.path.insert(0, str(backend_dir))
-    _install_celery_stub()
 
     data_root = tmp_path / "data_root"
     monkeypatch.setenv("FLOAT_DATA_DIR", str(data_root))
@@ -194,7 +139,29 @@ def test_knowledge_upload_accepts_safe_markdown_and_text_types(
     assert stored_path.read_text(encoding="utf-8").startswith("# Profile")
     assert metadata["kind"] == "document"
     assert metadata["type"] == "document"
+    assert metadata["origin"] == "upload"
     assert metadata["relative_path"] == f"workspace/{filename}"
+
+
+def test_downloaded_source_metadata_survives_in_documents(client, monkeypatch):
+    from app import routes
+
+    observed = {}
+
+    class FakeService:
+        def ingest_url(self, url, metadata):
+            observed.update(metadata)
+            return "web-doc"
+
+    monkeypatch.setattr(routes, "_get_rag_service", lambda: FakeService())
+    url = "https://example.test/reference"
+    assert client.post("/knowledge/add", json={"url": url}).status_code == 200
+    assert observed["origin"] == "download"
+    assert observed["source"] == url
+    assert (
+        routes._infer_attachment_origin({"relative_path": "downloaded/page.txt"})
+        == "download"
+    )
 
 
 def test_knowledge_upload_rejects_binary_markdown_before_write(
@@ -916,6 +883,7 @@ def test_attachment_rehydrate_preserves_existing_generated_caption(client, monke
                 "content_hash": content_hash,
                 "url": f"/api/attachments/{content_hash}/image.png",
                 "relative_path": f"uploads/{content_hash}/image.png",
+                "origin": "upload",
             },
         )
     ]

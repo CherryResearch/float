@@ -32,7 +32,8 @@ def folder_size_bytes(
         try:
             if not path.is_file():
                 continue
-            if ".cache" in path.parts:
+            relative_path = path.relative_to(root)
+            if ".cache" in relative_path.parts:
                 continue
             name = path.name.lower()
             if (
@@ -41,8 +42,7 @@ def folder_size_bytes(
                 or name.endswith(".metadata")
             ):
                 continue
-            relative_path = path.relative_to(root).as_posix()
-            if not path_matches_any(relative_path, include_patterns):
+            if not path_matches_any(relative_path.as_posix(), include_patterns):
                 continue
             total += path.stat().st_size
         except Exception:

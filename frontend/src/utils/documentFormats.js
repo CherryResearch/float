@@ -12,8 +12,17 @@ export const EDITABLE_TEXT_DOC_EXTENSIONS = new Set([
 
 export const getDocumentExtension = (value) => {
   if (typeof value !== "string") return "";
-  const clean = value.split("?")[0].split("#")[0].trim().toLowerCase();
-  const dot = clean.lastIndexOf(".");
-  if (dot < 0 || dot >= clean.length - 1) return "";
-  return clean.slice(dot + 1);
+  const source = value.trim();
+  let path = source.split(/[?#]/, 1)[0];
+  if (/^(?:https?:)?\/\//i.test(source)) {
+    try {
+      path = new URL(source, "https://localhost").pathname;
+    } catch {
+      return "";
+    }
+  }
+  const name = path.split(/[\\/]/).pop();
+  const dot = name.lastIndexOf(".");
+  if (dot < 0 || dot === name.length - 1) return "";
+  return name.slice(dot + 1).toLowerCase();
 };

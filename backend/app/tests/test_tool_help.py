@@ -1,6 +1,8 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 backend_dir = Path(__file__).resolve().parents[2]
 if str(backend_dir) not in sys.path:
     sys.path.insert(0, str(backend_dir))
@@ -54,6 +56,68 @@ def test_tool_help_returns_rich_single_tool_entry():
     assert any("canonical" in str(note).lower() for note in entry.get("notes", []))
 
 
+@pytest.mark.parametrize("save_together", [True, False], ids=["one-call", "later-link"])
+def test_memory_graph_help_examples_reopen_the_source(
+    tmp_path, monkeypatch, save_together
+):
+    from app import tools
+    from app.base_services import MemoryManager
+    from app.services.memory_temporal import observations
+    from app.tools import graph, memory
+    from app.utils.privacy_policy import data_policy_scope, policy_for_destination
+
+    manager = MemoryManager({"memory_store_path": str(tmp_path / "memory.sqlite3")})
+    tools.register_builtin_tools(manager)
+    monkeypatch.setattr(memory, "_MANAGER", manager)
+    monkeypatch.setattr(graph, "_GRAPH_STORE", manager._graph_store)
+    monkeypatch.setattr(memory, "_vectorize_memory_entry", lambda *args, **kwargs: None)
+
+    def call(name, args):
+        args = dict(args)
+        signature = _sign(name, args)
+        return manager.invoke_tool(name, user="tester", signature=signature, **args)
+
+    def examples(name):
+        return call("help", {"tool_name": name, "detail": "rich"})["tools"][0][
+            "examples"
+        ]
+
+    plain, linked = examples("remember")
+    with data_policy_scope(policy_for_destination("local")):
+        if save_together:
+            assert "2 nodes/1 claims" in call("remember", linked)
+        else:
+            assert call("remember", plain) == "ok"
+            assert call("graph.update", examples("graph.update")[0])["status"] == "ok"
+        result = call("graph.query", examples("graph.query")[0])
+        [claim] = result["claims"]
+        roles = {role["role_name"]: role for role in claim["roles"]}
+        names = {node["node_id"]: node["canonical_name"] for node in result["nodes"]}
+        assert claim["claim_id"] == "job-leave-sept.employment"
+        assert claim["predicate"] == "Employment" and claim["status"] == "active"
+        [fact] = [
+            f for f in observations(plain["key"], plain) if f.relation == "Employment"
+        ]
+        assert names[roles["person"]["node_id"]] == fact.subject == "Kai"
+        assert names[roles["employer"]["node_id"]] == fact.target == "XYZ"
+        assert roles["employment_state"]["value"] == fact.value == "On leave"
+        assert roles["observed_month"]["value"] == fact.when == "2026-09"
+        assert claim["source_kind"] == "memory" and claim["source_ref"] == plain["key"]
+        assert claim["metadata"]["memory_source_ref"]["key"] == plain["key"]
+        followed = call("graph.query", {"node_id": roles["person"]["node_id"]})
+        assert [row["claim_id"] for row in followed["claims"]] == [claim["claim_id"]]
+        source = call(
+            "recall",
+            {"key": claim["source_ref"], "mode": "exact", "include_source_ref": True},
+        )
+        assert source["value"] == plain["value"]
+        followup = {"memory_key": source["source_ref"]["key"]}
+        assert followup == examples("graph.query")[1]
+        with memory.owner_reviewed_recall():
+            [bound] = call("graph.query", followup)["claims"]
+        assert bound["claim_id"] == claim["claim_id"]
+
+
 def test_tool_help_accepts_full_detail_alias_without_signature_error():
     from app.tools.tool_help import tool_help
 
@@ -86,6 +150,8 @@ def test_tool_help_recall_mentions_hybrid_search():
     entry = result["tools"][0]
     notes = " ".join(str(note) for note in entry.get("notes", []))
     assert "hybrid" in notes.lower()
+    assert entry["required_args"] == ["query"]
+    assert all(set(example) == {"query"} for example in entry["examples"])
 
 
 def test_tool_help_tool_help_mentions_runtime_and_sandbox_checks():

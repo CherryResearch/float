@@ -19,20 +19,26 @@ function urlBase64ToUint8Array(base64String) {
 	return outputArray;
 }
 
+async function fetchPush(url, options) {
+	const response = await fetch(url, options);
+	if (!response.ok) throw new Error(`Push notification request failed (HTTP ${response.status})`);
+	return response;
+}
+
 export async function registerPush({ calendarNotifyMinutes } = {}) {
 	if (!('Notification' in window)) throw new Error('Notifications not supported');
 	const perm = await Notification.requestPermission();
 	if (perm !== 'granted') throw new Error('Permission denied');
 	const reg = await ensureServiceWorker();
 	if (!reg) throw new Error('No service worker');
-	const keyRes = await fetch('/api/push/public-key');
+	const keyRes = await fetchPush('/api/push/public-key');
 	const { publicKey, enabled } = await keyRes.json();
 	if (!enabled || !publicKey) throw new Error('Push not configured on server');
 	const sub = await reg.pushManager.subscribe({
 		userVisibleOnly: true,
 		applicationServerKey: urlBase64ToUint8Array(publicKey),
 	});
-	await fetch('/api/push/subscribe', {
+	await fetchPush('/api/push/subscribe', {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({ subscription: sub.toJSON(), enabled: true, calendar_notify_minutes: calendarNotifyMinutes }),
@@ -41,12 +47,15 @@ export async function registerPush({ calendarNotifyMinutes } = {}) {
 }
 
 export async function unregisterPush() {
-	const reg = await navigator.serviceWorker.getRegistration();
-	if (reg) {
-		const sub = await reg.pushManager.getSubscription();
+	await fetchPush('/api/push/unsubscribe', { method: 'POST' });
+	// Float has stopped sending. Browser cleanup can fail independently.
+	try {
+		const reg = await navigator.serviceWorker?.getRegistration();
+		const sub = await reg?.pushManager.getSubscription();
 		if (sub) await sub.unsubscribe();
+	} catch (err) {
+		console.warn('Could not remove the browser push subscription', err);
 	}
-	await fetch('/api/push/unsubscribe', { method: 'POST' });
 }
 
 

@@ -1,5 +1,5 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom";
 import { vi } from "vitest";
 
@@ -93,5 +93,23 @@ describe("ModelJobsPanel", () => {
 
     expect(await screen.findByText("gemma-4-E2B-it")).toBeInTheDocument();
     expect(screen.getByText(/25%/i)).toBeInTheDocument();
+  });
+
+  it("keeps a paused job when a refresh started before the pause finishes late", async () => {
+    const running = { id: "job-1", model: "test-model", status: "running" };
+    let finishOldRefresh;
+    axiosMocks.get
+      .mockResolvedValueOnce({ data: { jobs: [running] } })
+      .mockReturnValueOnce(new Promise((resolve) => { finishOldRefresh = resolve; }))
+      .mockResolvedValueOnce({ data: { jobs: [{ ...running, status: "paused" }] } });
+    axiosMocks.post.mockResolvedValueOnce({ data: {} });
+    render(<ModelJobsPanel />);
+
+    await screen.findByText("running");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    expect(await screen.findByText("paused")).toBeInTheDocument();
+    await act(async () => { finishOldRefresh({ data: { jobs: [running] } }); });
+    expect(screen.getByRole("button", { name: "Resume" })).toBeInTheDocument();
   });
 });

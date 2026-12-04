@@ -28,6 +28,7 @@ TOOL_NAME_ALIASES = {
 MODEL_HIDDEN_COMPATIBILITY_NAMES = {
     "create_event": "create_task",
     "memory.save": "remember",
+    "search_memory_history": "recall",
     "open_url": "computer.navigate",
     "tool_help": "help",
 }

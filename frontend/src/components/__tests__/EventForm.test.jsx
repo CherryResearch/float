@@ -114,6 +114,35 @@ describe("EventForm", () => {
     expect(actionsDraft).toHaveValue("Write follow-up plan");
   });
 
+  it("collapses and reopens the initially expanded action on the first click", async () => {
+    render(<EventForm isOpen event={{
+      id: "review", title: "Review", actions: [{ kind: "prompt", prompt: "Check my notes" }],
+    }} />);
+    const prompt = await screen.findByDisplayValue("Check my notes");
+    const row = within(prompt.closest("li"));
+    fireEvent.click(row.getByRole("button", { expanded: true }));
+    expect(row.queryByDisplayValue("Check my notes")).not.toBeInTheDocument();
+    fireEvent.click(row.getByRole("button", { expanded: false }));
+    expect(row.getByDisplayValue("Check my notes")).toBeVisible();
+  });
+
+  it("locks tool arguments while saving an event and reopens them after a failed save", async () => {
+    axios.get.mockResolvedValue({ data: { tools: [{
+      name: "remember", parameters: { type: "object", properties: { key: { type: "string" } } },
+    }] } });
+    let rejectSave;
+    vi.spyOn(axios, "post").mockImplementation(() => new Promise((_, reject) => { rejectSave = reject; }));
+    render(<EventForm isOpen event={{
+      id: "review", title: "Review",
+      actions: [{ kind: "tool", name: "remember", args: { key: "review-note" } }],
+    }} />);
+    const argument = await screen.findByDisplayValue("review-note");
+    fireEvent.click(screen.getByRole("button", { name: /update event/i }));
+    expect(argument).toBeDisabled();
+    rejectSave(new Error("Save unavailable"));
+    await waitFor(() => expect(argument).toBeEnabled());
+  });
+
   it("keeps one explicit close action as long editor sections expand", () => {
     const onCancel = vi.fn();
     render(

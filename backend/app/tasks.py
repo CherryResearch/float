@@ -18,42 +18,15 @@ from app.services.rag_provider import ingest_calendar_event, try_ingest_text
 from app.services.stt_service import STTService
 from app.services.tts_service import TTSService
 from app.utils import calendar_store, memory_store, user_settings
-from app.utils.metrics import celery_task_duration_seconds, celery_task_executions_total
 from app.utils.push import can_send_push, send_web_push
 from app.utils.telemetry import set_request_id
 from app.utils.time_resolution import resolve_timezone_name
+from app.utils.workspace_registry import (
+    load_workspace_state,
+    workspace_item_exclusion_reason,
+)
 from celery import Celery
 from celery import signals as celery_signals
-
-# Attempt to import service classes.
-# Fallback to dummy implementations if unavailable.
-try:
-    from app.services import ETLTools, RefinedServices, ToolService
-except ImportError:
-
-    class ToolService:
-        def call_tool(self, tool_id, *args, **kwargs):
-            return "Tool {} executed with args {} and kwargs {}".format(
-                tool_id, args, kwargs
-            )
-
-    class ETLTools:
-        def extract(self, source: Dict):
-            return {"status": "success", "data": "extracted data"}
-
-        def transform(self, data: Dict, transform_config: Dict):
-            return {
-                "status": "success",
-                "transformed_data": "transformed data",
-            }
-
-        def load(self, data: Dict):
-            return {"status": "success", "loaded": True}
-
-    class RefinedServices:
-        def embed_and_store(self, content: Dict) -> Dict:
-            return {"status": "success", "embedding": "dummy_embedding"}
-
 
 # Configure Celery using environment variables (fall back to Redis)
 broker_url = os.getenv("CELERY_BROKER_URL", "redis://localhost:6379/0")
@@ -114,10 +87,6 @@ def _celery_task_failure(task_id, exception, args, kwargs, einfo, task, **kw):  
         pass
 
 
-tool_service = ToolService()
-etl_tools = ETLTools()
-refined_services = RefinedServices()
-
 # Lead time before event start (in seconds) to trigger prompt
 EVENT_PROMPT_LEAD_TIME = int(os.getenv("EVENT_PROMPT_LEAD_TIME", "300"))
 
@@ -130,119 +99,27 @@ celery_app.conf.beat_schedule = {
 }
 
 
-@celery_app.task
-def execute_tool(tool_id, *args, **kwargs):
-    # executes the called tool in async context.
-    try:
-        _t0 = time.perf_counter()
-        result = tool_service.call_tool(tool_id, *args, **kwargs)
-        celery_task_executions_total.labels("execute_tool", "ok").inc()
-        celery_task_duration_seconds.labels("execute_tool", "ok").observe(
-            time.perf_counter() - _t0
-        )
-        return result
-    except ValueError as e:
-        celery_task_executions_total.labels("execute_tool", "bad_request").inc()
-        return f"Tool {tool_id} not found: {e}"
-    except Exception as e:
-        celery_task_executions_total.labels("execute_tool", "error").inc()
-        logging.error(f"Error during tool execution: {e}")
-        return f"Error during tool execution: {e}"
-
-
-@celery_app.task
-def long_running_task():
-    # placeholder for any long running tasks.
-    _t0 = time.perf_counter()
-    time.sleep(10)  # wait 10 seconds.
-    celery_task_executions_total.labels("long_running_task", "ok").inc()
-    celery_task_duration_seconds.labels("long_running_task", "ok").observe(
-        time.perf_counter() - _t0
-    )
-    return "long task complete."
-
-
-@celery_app.task
-def execute_etl_pipeline(
-    source: Dict, transform_config: Dict, load_target: Dict
-) -> Dict:
-    """
-    Executes the full ETL pipeline asynchronously.
-    - Extracts data from the source.
-    - Transforms the data according to the transform configuration.
-    - Loads the transformed data to the specified target.
-    Input schema:
+TASK_CHAIN_RETIRED = (
+    "The prototype task-chain API is retired. Use Calendar event actions for "
+    "scheduled work. Existing task results are available at GET /api/tasks/{task_id}."
+)
+RETIRED_CHAIN_TASK_NAMES = frozenset(
     {
-        "source": Dict,  # Configuration for the extract step
-        "transform_config": Dict,  # Configuration for the transform step
-        "load_target": Dict  # Configuration for the load step
+        "app.tasks.execute_tool",
+        "app.tasks.long_running_task",
+        "app.tasks.execute_etl_pipeline",
+        "app.tasks.generate_embedding_task",
     }
-    """
-    # Extract
-    _t0 = time.perf_counter()
-    extract_result = etl_tools.extract(source)
-    if extract_result.get("status") != "success":
-        celery_task_executions_total.labels("execute_etl_pipeline", "error").inc()
-        celery_task_duration_seconds.labels("execute_etl_pipeline", "error").observe(
-            time.perf_counter() - _t0
-        )
-        return {
-            "status": "error",
-            "step": "extract",
-            "message": extract_result.get("message"),
-        }
-
-    # Transform
-    # Depending on the source type, choose the correct key.
-    data_key = "html" if source.get("type") == "web" else "data"
-    transform_result = etl_tools.transform(
-        {"type": source.get("type"), "raw_data": extract_result.get(data_key)},
-        transform_config,
-    )
-    if transform_result.get("status") != "success":
-        celery_task_executions_total.labels("execute_etl_pipeline", "error").inc()
-        celery_task_duration_seconds.labels("execute_etl_pipeline", "error").observe(
-            time.perf_counter() - _t0
-        )
-        return {
-            "status": "error",
-            "step": "transform",
-            "message": transform_result.get("message"),
-        }
-
-    # Load
-    load_result = etl_tools.load(
-        {"type": load_target.get("type"), "content": transform_result}
-    )
-    if load_result.get("status") != "success":
-        celery_task_executions_total.labels("execute_etl_pipeline", "error").inc()
-        celery_task_duration_seconds.labels("execute_etl_pipeline", "error").observe(
-            time.perf_counter() - _t0
-        )
-        return {
-            "status": "error",
-            "step": "load",
-            "message": load_result.get("message"),
-        }
-
-    celery_task_executions_total.labels("execute_etl_pipeline", "ok").inc()
-    celery_task_duration_seconds.labels("execute_etl_pipeline", "ok").observe(
-        time.perf_counter() - _t0
-    )
-    return {"status": "success"}
+)
 
 
-@celery_app.task
-def generate_embedding_task(content: Dict) -> Dict:
-    """
-    Generates embeddings for given content and stores it asynchronously.
-    Input schema:
-    {
-        "text": str,  # Text to embed
-        "metadata": Dict  # Metadata to store alongside embeddings
-    }
-    """
-    return refined_services.embed_and_store(content)
+def _reject_retired_chain_step(*args, **kwargs):
+    raise RuntimeError(TASK_CHAIN_RETIRED)
+
+
+# Workers may still receive steps queued by an older Float installation.
+for _task_name in RETIRED_CHAIN_TASK_NAMES:
+    celery_app.task(name=_task_name)(_reject_retired_chain_step)
 
 
 def _float_online() -> bool:
@@ -507,12 +384,13 @@ def rehydrate_memories(limit: Optional[int] = None) -> Dict[str, Any]:
     """Embed legacy memory items that lack vectors."""
     target = _resolve_memory_store_path()
     try:
-        snapshot = memory_store.load(target)
+        previous = memory_store.load(target)
     except Exception as exc:
         logging.warning("rehydrate_memories: failed to load store: %s", exc)
         return {"reindexed": 0, "scanned": 0, "error": "load_failed"}
-    if not isinstance(snapshot, dict):
+    if not isinstance(previous, dict):
         return {"reindexed": 0, "scanned": 0, "error": "invalid_store"}
+    snapshot = dict(previous)
     max_items = None
     if limit is not None:
         try:
@@ -522,21 +400,45 @@ def rehydrate_memories(limit: Optional[int] = None) -> Dict[str, Any]:
     updated = 0
     scanned = 0
     changed = False
+    profiles = load_workspace_state()[0]
     for key in snapshot:
         if max_items is not None and scanned >= max_items:
             break
         entry = snapshot.get(key)
-        if not isinstance(entry, dict):
-            entry = {"value": entry}
+        entry = dict(entry) if isinstance(entry, dict) else {"value": entry}
         value = entry.get("value")
         if not isinstance(value, str) or not value.strip():
             continue
         scanned += 1
-        if entry.get("vectorized_at"):
+        expiry = coerce_epoch_seconds(entry.get("decay_at") or entry.get("end_time"))
+        if (
+            entry.get("vectorized_at")
+            or entry.get("vectorize") is False
+            or entry.get("rag_excluded")
+            or entry.get("archived")
+            or entry.get("pruned_at")
+            or (expiry is not None and expiry <= time.time())
+            or str(entry.get("sensitivity") or "").lower() in {"protected", "secret"}
+            or entry.get("encrypted")
+            or workspace_item_exclusion_reason(
+                namespace=entry.get("source_sync_namespace"),
+                values=[
+                    key,
+                    entry.get("source_sync_relative_path"),
+                    entry.get("source_path"),
+                    entry.get("source"),
+                    entry.get("root_source"),
+                    entry.get("title"),
+                ],
+                profiles=profiles,
+                purpose="default_recall",
+            )
+        ):
             continue
         metadata = {
-            "kind": "memory_refresh",
+            "kind": "memory",
             "memory_key": key,
+            "source": f"memory:{key}",
             "namespace": entry.get("namespace"),
             "tags": entry.get("tags"),
             "sensitivity": entry.get("sensitivity"),
@@ -545,15 +447,29 @@ def rehydrate_memories(limit: Optional[int] = None) -> Dict[str, Any]:
         if not doc_id:
             continue
         entry["vectorized_at"] = time.time()
-        entry.setdefault("vectorize", True)
+        entry["vectorize"] = True
+        entry["rag_doc_id"] = doc_id
         snapshot[key] = entry
         updated += 1
         changed = True
     if changed:
         try:
-            memory_store.save(snapshot, target)
+            memory_store.save(snapshot, target, previous=previous)
+        except memory_store.MemoryWriteConflict:
+            return {
+                "reindexed": 0,
+                "scanned": scanned,
+                "attempted": updated,
+                "error": "write_conflict",
+            }
         except Exception as exc:
             logging.warning("rehydrate_memories: failed to persist store: %s", exc)
+            return {
+                "reindexed": 0,
+                "scanned": scanned,
+                "attempted": updated,
+                "error": "save_failed",
+            }
     return {"reindexed": updated, "scanned": scanned}
 
 

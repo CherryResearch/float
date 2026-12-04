@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 
 const AUTO_REFRESH_MS = 5000;
@@ -49,20 +49,24 @@ const ModelJobsPanel = () => {
   const [error, setError] = useState("");
   const [autoRefresh, setAutoRefresh] = useState(false);
   const [busyJobId, setBusyJobId] = useState("");
+  const latestRefresh = useRef(0);
 
   const refreshJobs = async () => {
+    const request = ++latestRefresh.current;
     setLoading(true);
     setError("");
     try {
       const response = await axios.get("/api/models/jobs", {
         params: { limit: 50, include_finished: true },
       });
+      if (request !== latestRefresh.current) return;
       setJobs(Array.isArray(response?.data?.jobs) ? response.data.jobs : []);
     } catch (err) {
+      if (request !== latestRefresh.current) return;
       setJobs([]);
       setError(err?.response?.data?.detail || "Failed to load model jobs");
     } finally {
-      setLoading(false);
+      if (request === latestRefresh.current) setLoading(false);
     }
   };
 

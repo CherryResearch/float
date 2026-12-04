@@ -5,6 +5,11 @@ export const CHAT_WINDOW_VIEWPORT_GUTTER = 32;
 export const CHAT_WINDOW_KEYBOARD_STEP = 24;
 export const CHAT_WINDOW_KEYBOARD_STEP_FAST = 48;
 
+export const getSidebarWidthBounds = (side, viewportWidth) => {
+  const minWidth = side === "left" ? 180 : 220;
+  return { minWidth, maxWidth: Math.max(minWidth, Math.min(760, viewportWidth - 96)) };
+};
+
 const normalizeViewportWidth = (viewportWidth) => {
   const parsed = Number(viewportWidth);
   if (Number.isFinite(parsed) && parsed > 0) {
