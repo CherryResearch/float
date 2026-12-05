@@ -1,6 +1,5 @@
 """Cold chat source selection with real memory writes and a no-model reply."""
 
-import importlib.util
 import json
 import os
 import sqlite3
@@ -13,12 +12,8 @@ from app.main import app
 from app.services import rag_service
 from app.services.memory_consolidation import MemoryConsolidation
 from app.services.recall_ranking import distinguish_named_memories
+from app.tests import memory_eval_support as runner
 from fastapi.testclient import TestClient
-
-EVAL_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "notebooks/evaluations/personal_distinctions_memory_eval.py"
-)
 
 
 def build_recall_runtime(monkeypatch, tmp_path):
@@ -166,9 +161,6 @@ def recall_runtime(monkeypatch, tmp_path):
 
 def test_cold_chat_recall_pack(recall_runtime):
     client, _, _, captured = recall_runtime
-    spec = importlib.util.spec_from_file_location("recall_eval", EVAL_PATH)
-    runner = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runner)
     config = json.loads(runner.INPUT_PATH.read_text(encoding="utf-8"))
     for note in config["corpus"]:
         endpoint = f"/api/memory/{note['id']}"

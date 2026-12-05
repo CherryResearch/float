@@ -1,25 +1,17 @@
 """Scoring regressions and opt-in capture of the synthetic cold-chat holdout."""
 
 import hashlib
-import importlib.util
 import json
 import os
 import re
 from pathlib import Path
 
 import pytest
-
-EVAL_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "notebooks/evaluations/personal_distinctions_memory_eval.py"
-)
+from app.tests import memory_eval_support as runner
 
 
 def eval_pack(filename="input.json"):
-    spec = importlib.util.spec_from_file_location("memory_eval", EVAL_PATH)
-    runner = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runner)
-    path = EVAL_PATH.parent / "variants" / "temporal_memory_holdout" / filename
+    path = runner.FIXTURES_ROOT / "temporal_memory_holdout" / filename
     return runner, json.loads(path.read_text(encoding="utf-8")), path
 
 

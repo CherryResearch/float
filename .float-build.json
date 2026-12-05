@@ -1,9 +1,9 @@
 {
-  "build_code": "b2026.12.04.7",
-  "built_at": "2026-12-04T23:49:34.220659+00:00",
+  "build_code": "b2026.12.04.8",
+  "built_at": "2026-12-05T00:05:10.495765+00:00",
   "release_version": "0.1.0a1",
   "schema_version": 1,
-  "snapshot_digest": "0b1ef6819897004a2b492c3b2aef2b171ab363be1c888914c35f400ab7e22edd",
+  "snapshot_digest": "76ed047d3cc098ce74dd9f23802cec5b07cc3cafcfa601d3f3a21c3871561ae7",
   "source_dirty": false,
-  "source_revision": "7fb3dae01fe1e4729f9b9fe56fdde2d172d9e005"
+  "source_revision": "9baef03f4e6f0418349b2e8ed9c33931bac16dfe"
 }

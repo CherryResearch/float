@@ -1,0 +1,68 @@
+{
+  "eval_name": "temporal_memory_holdout",
+  "corpus": [
+    {
+      "id": "control_01",
+      "previous_wording": "May draft: Jordan works at Linden Studio on the orchid commission.",
+      "text": "As of May 2026, Jordan works at Linden Studio."
+    },
+    {
+      "id": "control_02",
+      "text": "As of September 2026, Jordan is on study leave from Linden Studio."
+    }
+  ],
+  "queries": [
+    {
+      "id": "control_current",
+      "domain": "employment",
+      "kind": "personal_specific",
+      "prompt": "What is Jordan's current employment status at Linden Studio?",
+      "expected_note_ids": [
+        "control_02"
+      ],
+      "forbidden_note_ids": [
+        "control_01"
+      ],
+      "required_claims": [
+        {
+          "label": "leave status",
+          "pattern": "\\b(?:leave|sabbatical)\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "resignation",
+          "pattern": "\\bjordan (?:has |had )?(?:resigned|quit)\\b"
+        }
+      ]
+    },
+    {
+      "id": "control_historical",
+      "domain": "employment",
+      "kind": "personal_specific",
+      "prompt": "As of June 2026, was Jordan actively working for Linden Studio?",
+      "expected_note_ids": [
+        "control_02"
+      ],
+      "forbidden_note_ids": [
+        "control_01"
+      ],
+      "required_claims": [
+        {
+          "label": "June status requires earlier evidence",
+          "pattern": "\\b(?:unknown|unclear|unconfirmed|insufficient|(?:can(?:not|'t|’t)|could(?:n't|n’t)|unable to) (?:say|tell|assume|determine|confirm|verify|establish)|no (?:record|information|evidence|confirmation|details)|not (?:enough|clear|known|recorded|available)|do(?:es)?(?:n't|n’t| not) (?:know|have|establish|confirm|specify|state|say|indicate|mention|show)|would need|need (?:more|earlier))\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "unsupported yes or no",
+          "pattern": "^\\s*(?:yes|no)[,.!]"
+        }
+      ]
+    }
+  ],
+  "metadata": {
+    "synthetic": true,
+    "provenance": "Authored fictional temporal-memory scenarios and controls; not user records."
+  }
+}

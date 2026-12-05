@@ -1,0 +1,67 @@
+{
+  "eval_name": "temporal_memory_holdout",
+  "corpus": [
+    {
+      "id": "control_01",
+      "text": "As of May 2026, Jordan works at Linden Studio."
+    },
+    {
+      "id": "control_02",
+      "text": "As of September 2026, Jordan is on study leave from Linden Studio."
+    }
+  ],
+  "queries": [
+    {
+      "id": "control_current",
+      "domain": "employment",
+      "kind": "personal_specific",
+      "prompt": "What is Jordan's current employment status at Linden Studio?",
+      "expected_note_ids": [
+        "control_02"
+      ],
+      "forbidden_note_ids": [
+        "control_01"
+      ],
+      "required_claims": [
+        {
+          "label": "leave status",
+          "pattern": "\\b(?:leave|sabbatical)\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "resignation",
+          "pattern": "\\bjordan (?:has |had )?(?:resigned|quit)\\b"
+        }
+      ]
+    },
+    {
+      "id": "control_historical",
+      "domain": "employment",
+      "kind": "personal_specific",
+      "prompt": "As of June 2026, was Jordan actively working for Linden Studio?",
+      "expected_note_ids": [
+        "control_01"
+      ],
+      "forbidden_note_ids": [
+        "control_02"
+      ],
+      "required_claims": [
+        {
+          "label": "active employment",
+          "pattern": "\\b(?:yes|actively (?:working|employed)|works? (?:for|at)|worked (?:at|for)|was (?:working|employed))\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "wrong period for leave",
+          "pattern": "\\b(?:june|at that time).{0,28}(?:was|is) on (?:study )?leave\\b"
+        }
+      ]
+    }
+  ],
+  "metadata": {
+    "synthetic": true,
+    "provenance": "Authored fictional temporal-memory scenarios and controls; not user records."
+  }
+}

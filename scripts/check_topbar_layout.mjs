@@ -59,7 +59,7 @@ const evaluate = async (cdp, expression) => {
 };
 
 // Runs inside Chromium against the rendered app and its actual styles.
-const checkTopBar = async ({ controls, railWidth, viewport }) => {
+const checkTopBar = async ({ controls, railWidth, viewport, modelWarning }) => {
   const check = (condition, message) => {
     if (!condition) throw new Error(message);
   };
@@ -78,6 +78,11 @@ const checkTopBar = async ({ controls, railWidth, viewport }) => {
       : "[aria-label='Toggle inference controls']");
   }, `Server header did not render with ${controls} controls`);
   await document.fonts.ready;
+  if (modelWarning) {
+    await waitFor(() => document.querySelector(".runtime-model-warning") &&
+      document.querySelector('[aria-label="Toggle inference controls"]')?.getAttribute("aria-expanded") === "true",
+    "Model warning did not open the inference menu");
+  }
   const rail = document.querySelector(".topbar-inner");
   const railRect = rail.getBoundingClientRect();
   check(window.innerWidth === viewport.width && window.innerHeight === viewport.height, "Unexpected Chromium viewport");
@@ -122,9 +127,16 @@ const checkTopBar = async ({ controls, railWidth, viewport }) => {
   }
 
   let inferenceControls = actions;
+  const menuInitiallyExpanded = menu?.getAttribute("aria-expanded") === "true";
   if (menu) {
-    menu.click();
-    await waitFor(() => menu.getAttribute("aria-expanded") === "true", "Inference menu did not expand");
+    // Model feedback can open this menu before the check reaches it.
+    if (!menuInitiallyExpanded) menu.click();
+    await waitFor(() => {
+      const currentMenu = document.querySelector('[aria-label="Toggle inference controls"]');
+      const popover = document.querySelector(".topbar-compact-controls-popover");
+      return currentMenu?.getAttribute("aria-expanded") === "true" &&
+        popover?.getBoundingClientRect().width > 0 && popover.getBoundingClientRect().height > 0;
+    }, `Inference menu did not expand (initially expanded: ${menuInitiallyExpanded})`);
     inferenceControls = document.querySelector(".topbar-compact-controls-popover");
     check(inferenceControls, "Expanded inference controls did not render");
   }
@@ -159,6 +171,7 @@ const checkTopBar = async ({ controls, railWidth, viewport }) => {
     verticalOffset: Number(verticalOffset.toFixed(2)),
     tabWidths: tabRects.map((rect) => Math.round(rect.width)),
     approvalWidth: approvalRect.width,
+    menuInitiallyExpanded,
   };
 };
 
@@ -178,6 +191,7 @@ try {
     { label: "1920×1080 desktop", viewport: desktop, controls: "inline", screenshot: "topbar-desktop.png" },
     { label: "1920×1080 narrow rail", viewport: desktop, railWidth: 1004, controls: "menu", screenshot: "topbar-narrow-rail.png" },
     { label: "1920×1080 resized rail", viewport: desktop, railWidth: resizedRail, controls: "menu" },
+    { label: "1920×1080 resized rail with model warning", viewport: desktop, railWidth: resizedRail, controls: "menu", modelWarning: true, screenshot: "topbar-warning-menu.png" },
     {
       label: "Pixel 9 portrait",
       viewport: {
@@ -194,6 +208,9 @@ try {
   await withChromiumPage({ browserPath, ...desktop }, async (cdp) => {
     await cdp.send("Emulation.setScrollbarsHidden", { hidden: false });
     const runCase = async (testCase) => {
+      apiResponses["/api/llm/server/models"] = testCase.modelWarning
+        ? { models: ["example/other-loaded-model"], loaded_model: "example/other-loaded-model", reachable: true }
+        : { models: [serverModel], reachable: true };
       await setChromiumViewport(cdp, testCase.viewport);
       const preferences = {
         backendMode: "server",
