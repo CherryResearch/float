@@ -1,6 +1,6 @@
 # Float API Reference
 
-Updated: 2026-08-06
+Updated 2026-11-24
 
 This is a curated reference for the current local FastAPI surface. Most routes are mounted under `/api`; root health probes also exist at `/` and `/health`.
 
@@ -22,7 +22,7 @@ The implementation source of truth is the router aggregate in `backend/app/route
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/api/chat` | `POST` | Main chat entrypoint. Accepts mode, model/runtime hints, prompt text, attachments, and workflow context. |
-| `/api/chat/continue` | `POST` | Continue after tool decisions/results or regenerate from saved assistant state. |
+| `/api/chat/continue` | `POST` | Continue after tool decisions/results or regenerate from saved assistant state. To retry a failed model response after a tool finished, send the latest assistant message ID and its `metadata.tool_continuation_attempt` as `retry_failed_continuation_attempt` (older turns use `metadata.tool_continuation_rounds` for the attempt number). Float reuses the saved tool result. An approved local history investigation returns its display-only answer in `private_memory_answer` with `Cache-Control: no-store`. Use `message` for transcript storage and sync. |
 | `/api/llm/generate` | `POST` | Lower-level generation endpoint used by tests and internal callers. |
 | `/api/stream/thoughts` | `GET` | SSE stream for thought/tool/agent-console events. |
 | `/api/history` | `POST` | Store one timeline/history payload. |
@@ -40,14 +40,16 @@ The chat, continuation, and generation request models accept `thinking` as a boo
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/api/voice/connect` | `POST` | Current cloud-default live voice bootstrap. In Realtime API mode, returns browser-facing Realtime connection details. |
-| `/api/voice/stream` | `POST` | Older worker-backed voice stream path; not used when the browser streams directly to OpenAI Realtime. |
+| `/api/voice/connect` | `POST` | Selects the configured voice protocol. Realtime returns an ephemeral secret, GPT-Live returns session metadata, and LiveKit returns a room URL and token. |
+| `/api/voice/live/offer` | `POST` | For GPT-Live, exchanges `{"sdp": "<offer>"}` for an SDP answer and provider session ID. A selection change returns HTTP 409. |
+| `/api/voice/stream` | `POST` | Enqueues an uploaded audio chunk for the legacy LiveKit-mode worker. |
+| `/api/voice/transcribe` | `POST` | Accepts a recording as multipart `file` and optional `model`. Returns recognized text, model, and provider for the composer. |
 | `/api/voice/tts` | `POST` | Text-to-speech generation. Accepts `text`, optional `model`, optional TTS `voice`, and `audio_format` (`mp3`, `opus`, `aac`, `flac`, `wav`, `wave`, or `pcm`). Local TTS currently returns `wav` only. |
 | `/api/stream/sessions` | `POST` | Experimental device streaming/session sketch. |
 | `/api/stream/candidates` | `POST` | Experimental ICE/signaling candidate route. |
 | `/api/stream/sessions/{session_id}` | `GET` / `DELETE` | Experimental streaming session status/end routes. |
 
-OpenAI Realtime is the current cloud-default live voice path. Gemma 4 is not a supported live voice transport in this pass; use Gemma 4 through the language-model lanes. LiveKit remains a fallback transport and Pipecat remains an explored pipeline option.
+OpenAI Realtime is the cloud default. GPT-Live uses Float to negotiate a WebRTC connection. A LiveKit room can carry audio to an external room agent. The legacy `POST /live/session` returns catalog readiness with `status: catalog_only`. Its prototype `/live/ws` closes with code 1008. The former `/live/image` and `/live/worker-event` endpoints return HTTP 410.
 
 OpenAI TTS uses `/v1/audio/speech` with `gpt-4o-mini-tts`, `tts-1`, or `tts-1-hd`. TTS voice presets are separate from live Realtime voices and local provider models.
 
@@ -66,7 +68,7 @@ OpenAI TTS uses `/v1/audio/speech` with `gpt-4o-mini-tts`, `tts-1`, or `tts-1-hd
 | `/api/actions` | `GET` | List tracked write actions plus non-revertible deployment metadata events. Content-bearing undo snapshots still follow the configured Action History retention. |
 | `/api/actions/{action_id}` | `GET` | Inspect a tracked action/diff. |
 | `/api/actions/revert` | `POST` | Revert tracked write actions when conflict checks allow it. |
-| `/api/agents/console` | `GET` | Hydrate Agent Console cards after refresh/reconnect. |
+| `/api/agents/console` | `GET` | Hydrate Agent Console cards after refresh/reconnect. Optional `memory_review_only=true` returns just the latest device-local check under `agents`. The browser uses this after a content-free console refresh event. |
 | `/api/background/autonomy/status` | `GET` | Inspect the bounded background autonomy supervisor, attention-ranked reflection candidates, heartbeat, runtime budget, satisfaction threshold, and scheduled-action counts. |
 | `/api/background/autonomy/tick` | `POST` | Run or dry-run one bounded background autonomy tick. Payloads can override `mode`, `max_reflections`, `max_runtime_seconds`, and `satisfied_threshold`; routine loop startup remains opt-in via Settings/environment config. |
 
@@ -99,6 +101,14 @@ Current built-in tool metadata lives in `backend/app/tool_catalog.py`; current c
 | `/api/memory/search` | `POST` | Deterministic memory text search. |
 | `/api/memory/rag/rehydrate` | `POST` | Reindex memory rows into RAG. |
 | `/api/memory/graph` | `GET` | Current memory/provenance graph projection. |
+| `/api/memory-versions?key=…` | `GET` / `DELETE` | Page through local source wording or erase versions for one key. Supply `version_id` to delete a single version. |
+| `/api/memory-versions/search` | `POST` | Deliberate owner-local history lookup. Search by phrase or scope to an exact memory `key`. With a key, `version_id` identifies one retained wording revision and `proposal_id` identifies one past observation. Each hit includes a `source_ref` that can be passed back as the exact lookup arguments. Returns `results` and `next_cursor`. An empty page with a cursor can be continued. |
+| `/api/memory-versions/policy` | `GET` / `PUT` | Device-wide wording-history retention in days. The default is -1 (until deleted). Finite options are 7, 30, 90, 365, 1095 and 1825. A value of 0 clears history and stops recording. |
+| `/api/memory-consolidation/job` | `GET` / `POST` | Inspect the latest local check or start one. A running or waiting job keeps its identity. A due relationship can create a follow-up with `origin=review_date`. |
+| `/api/memory-consolidation/job/{id}/{action}` | `POST` | Pause or resume a specific current job. |
+| `/api/memory-consolidation/review` | `GET` | List suggestions by status with pagination and current source previews. |
+| `/api/memory-consolidation/review/{id}` | `POST` | Accept, dismiss, or reopen a suggestion. The frontend sends its displayed decision revision. A stale review returns HTTP 409. |
+| `/api/memory-consolidation/graph` | `GET` | Page through accepted, currently valid edges. Optional `q` matches a tag or source key prefix. |
 | `/api/graph/schema` | `GET` | Durable graph node/claim schema for tools and editors. |
 | `/api/graph` | `GET` / `POST` | Read or upsert durable graph nodes and multi-role claims; `POST` returns an action-history revision when tracking is enabled. |
 | `/api/knowledge/upload` | `POST` | Upload a document into knowledge. |
@@ -110,6 +120,7 @@ Current built-in tool metadata lives in `backend/app/tool_catalog.py`; current c
 | `/api/knowledge/{doc_id}` | `GET` / `PUT` / `DELETE` | Inspect, update, or delete a knowledge row. |
 | `/api/knowledge/trace/{doc_id}` | `GET` | Fetch full normalized text/metadata for auditing a retrieved match. |
 | `/api/knowledge/file/{doc_id}` | `GET` | Serve a local file only when it resolves inside the managed data/files area. |
+| `/api/documents/workspace` | `GET` | On the owner's device, list Float workspace files with an optional `q` path filter, or preview UTF-8 text with `path`. Results contain up to 100 paths or the first 16 KiB of text. |
 | `/api/knowledge/reveal/{doc_id}` | `GET` | Reveal/open a safe local knowledge source location. |
 | `/api/attachments/upload` | `POST` | Upload an attachment. The optional `source_url` form field records passive, potentially stale HTTP(S) provenance; Float does not fetch it and rejects URLs carrying userinfo, signed-query, or fragment credentials. |
 | `/api/attachments` | `GET` | List attachment descriptors, including the durable content hash, current managed relative path, reconstructable Float retrieval URL, and optional recorded source URL. |
@@ -123,6 +134,8 @@ Current built-in tool metadata lives in `backend/app/tool_catalog.py`; current c
 | `/api/attachments/{content_hash}` | `DELETE` | Delete an attachment plus canonical, text-RAG, and CLIP retrieval records, including namespaced sync mirrors. Partial mirror cleanup leaves a visible retryable tombstone. Deletion invalidates queued index generations so delayed work cannot resurrect metadata or retrieval records. |
 
 SQLite is the canonical knowledge/memory store. Chroma is the default retrieval mirror. Weaviate is optional and exposed through `/api/weaviate/status`, `/api/weaviate/start`, and `/api/knowledge/import/weaviate`.
+
+Dated suggestions include a `temporal` object with the subject, proposed changes, source keys for each value, unresolved questions and an optional evidence-backed `review_on`. Each change identifies its relationship, target, observations, dates and date basis. A month-only value uses `YYYY-MM`. The frontend uses the ordinary accept decision for **Mark reviewed** on a due follow-up.
 
 ## Conversations And Threads
 
@@ -165,8 +178,8 @@ Conversation sidecar metadata can exist without a matching conversation JSON fil
 | `/api/work/runs/{receipt_id}/attempts` | `GET` | Lazily inspect current indexed provider-attempt snapshots for one receipt, including retry/error categories, retry links, checkpoint/effect-watermark digests, state-delta certainty, and each attempt's internal `transition_count`. Response `count` counts attempt snapshots, not their internal transitions. Prompt bodies, raw provider responses, raw error messages, and checkpoint contents are excluded. |
 | `/api/work/runs/{receipt_id}/effects` | `GET` | Lazily inspect each effect's current redacted snapshot and internal `transition_count`, including `intent`/`dispatched`/`acknowledged`/`confirmed`/`unknown`/`not_dispatched` status, scope, replay policy, certainty, permission/approval metadata, digests, and remote operation ids when available. Response `count` counts effect snapshots, not internal transitions. Tool arguments and raw results are excluded; append-only transition rows remain internal. `acknowledged` with `reported_success` records a non-error tool return; `confirmed` is reserved for independent remote-state reconciliation. |
 | `/api/work/runs/{receipt_id}/effects/{effect_id}/reconcile` | `POST` | Record `confirm_applied` or `confirm_no_change` for one uncertain effect without replaying it, then project Activity and Calendar state. This is a user-directed receipt, not independent remote verification. |
-| `/api/tasks/` | `POST` | Create a task through the shared task surface. |
-| `/api/tasks/{task_id}` | `GET` | Read task state. |
+| `/api/tasks/` | `POST` | Retired prototype task chains return `410 Gone`. Schedule work through Calendar event actions. |
+| `/api/tasks/{task_id}` | `GET` | Read an existing Celery task's state and result while its result backend retains it. Historical success records reflect what the original worker reported. |
 | `/api/notify` | `POST` | Add a local notification. |
 | `/api/notifications/recent` | `GET` | List recent notifications. |
 | `/api/stream/notifications` | `GET` | SSE notifications stream. |
@@ -181,6 +194,8 @@ Provider-attempt and effect snapshots currently originate from the scheduled-act
 | --- | --- | --- |
 | `/api/settings` | `GET` / `POST` | Read/update runtime settings and persisted `.env` values. |
 | `/api/user-settings` | `GET` / `POST` | Read/update UI/user preferences. |
+| `/api/soul` | `GET` / `PATCH` | On the owner's device, view and edit Float’s self notes. New profiles default to `enabled=true`, `use_in_chat=true` and `local_only=false`. Chat selects up to 600 characters for the current model. Updates require `expected_revision`. A stale revision returns 409. Use `restore_revision` to restore text while keeping current settings. |
+| `/api/soul/revisions/{revision}` | `GET` | Read one saved version of Float’s self notes, including its author and originating chat reference when available. |
 | `/api/themes` | `GET` / `POST` | List or save user-created themes. |
 | `/api/themes/{theme_id}` | `DELETE` | Delete a user theme. |
 | `/api/workflows/catalog` | `GET` | Read built-in workflow profile metadata. |
@@ -191,7 +206,7 @@ Provider-attempt and effect snapshots currently originate from the scheduled-act
 | `/api/workflows/skills/{skill_id}/rename` | `POST` | Rename one unlinked local-only skill document without replacing another id. |
 | `/api/workflows/skills/{skill_id}/export` | `GET` | Export the active skill Markdown. |
 | `/api/workflows/skills/{skill_id}/draft` | `POST` | Request an audited reflection proposal that remains unsaved until the user explicitly saves it. |
-| `/api/openai/models` | `GET` | Cached provider inventory plus `selectable_models`, lifecycle `catalog`, and optional persisted-selection `migration`; accepts `selected_model` and `include_non_chat`. |
+| `/api/openai/models` | `GET` | Cached provider inventory with `selectable_models`, lifecycle `catalog`, and optional persisted-selection `migration`. Catalog rows include provider-reported token limits. On the official OpenAI API, a published context window for a recognized model carries `context_window_source: openai_model_spec`. Accepts `selected_model` and `include_non_chat`. |
 | `/api/llm/provider/status` | `GET` | Managed local provider runtime status. |
 | `/api/llm/provider/models` | `GET` | Managed local provider model inventory. |
 | `/api/llm/provider/start`, `/api/llm/provider/stop` | `POST` | Start/stop local-managed provider server when supported. |
@@ -237,6 +252,7 @@ Current API defaults focus on OpenAI `chat-latest` (`GPT latest (...)` in the UI
 | `/api/sync/plan` | `POST` | Local preview of pull/push changes using a peer/workspace-scoped common ancestor when available. |
 | `/api/sync/apply` | `POST` | Apply selected sync changes and record a successful data checkpoint for later creation/edit/deletion/conflict classification. |
 | `/api/sync/reviews/{review_id}/approve`, `/reject` | `POST` | Approve or reject inbound push review items. |
+| `/api/sync/reviews/dismiss` | `POST` | Dismiss completed sync notifications by `review_ids`. Pending requests and decision history are preserved. Returns the number dismissed and the refreshed inbox. |
 | `/api/sync/operations/{operation_id}/cancel` | `POST` | Record cancellation intent for one sync operation; completed remote work is not rolled back implicitly. |
 
 Sync covers conversations, memories, knowledge, graph rows, attachments, calendar files, and workspace preferences. It is an alpha trusted-device flow, not a public gateway or background-sync system.

@@ -286,6 +286,8 @@ export const serializeCsvDocument = (rows, options = {}) => {
     .map((row) =>
       (Array.isArray(row) ? row : []).map((value) => {
         const text = String(value ?? "");
+        // A sole empty field needs quotes to distinguish it from a blank line.
+        if (row.length === 1 && text === "") return '""';
         if (!needsCsvQuotes(text, delimiter)) return text;
         return `"${text.replace(/"/g, '""')}"`;
       }).join(delimiter),

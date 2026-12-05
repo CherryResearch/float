@@ -19,6 +19,41 @@ def client(tmp_path, monkeypatch):
     return TestClient(app)
 
 
+def test_workspace_private_patterns_preserve_dotfile_names():
+    from app.utils.workspace_registry import workspace_item_exclusion_reason
+
+    settings = {
+        "workspace_profiles": [
+            {
+                "id": "work",
+                "namespace": "work",
+                "private_patterns": ["./.draft", ".notes/*"],
+            }
+        ]
+    }
+    for path in ["work/nested/.draft", "./work/.notes/a.txt", ".notes/a.txt"]:
+        assert (
+            workspace_item_exclusion_reason(
+                namespace="work", values=[path], settings=settings
+            )
+            == "private_pattern"
+        )
+    for path in ["work/nested/draft", "notes/a.txt"]:
+        assert (
+            workspace_item_exclusion_reason(
+                namespace="work", values=[path], settings=settings
+            )
+            is None
+        )
+    legacy_profile = {"id": "root", "private_patterns": ["draft"]}
+    assert (
+        workspace_item_exclusion_reason(
+            namespace="", values=["./.draft"], profiles=[legacy_profile]
+        )
+        == "private_pattern"
+    )
+
+
 def test_user_settings_persist(client, tmp_path, monkeypatch):
     payload = {
         "history": ["sess-1"],

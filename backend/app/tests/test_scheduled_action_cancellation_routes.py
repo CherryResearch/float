@@ -124,13 +124,13 @@ def test_pending_action_cancels_before_dispatch_and_invalidates_authorization(
     )
     replay_attempts = []
 
-    from app import tasks
+    from workers import scheduled_tool_runner
 
-    def fail_if_replayed(*args, **kwargs):
+    async def fail_if_replayed(*args, **kwargs):
         replay_attempts.append((args, kwargs))
         raise AssertionError("cancellation must not replay a tool")
 
-    monkeypatch.setattr(tasks, "execute_tool", fail_if_replayed)
+    monkeypatch.setattr(scheduled_tool_runner, "_invoke_tool", fail_if_replayed)
 
     response = client.post(_endpoint(ids), json={"run_id": ids["run_id"]})
 
@@ -228,13 +228,13 @@ def test_stale_pending_status_with_dispatched_effect_projects_reconciliation(
     calendar_store.save_event(ids["event_id"], event)
     replay_attempts = []
 
-    from app import tasks
+    from workers import scheduled_tool_runner
 
-    def fail_if_replayed(*args, **kwargs):
+    async def fail_if_replayed(*args, **kwargs):
         replay_attempts.append((args, kwargs))
         raise AssertionError("stale cancellation must not replay a tool")
 
-    monkeypatch.setattr(tasks, "execute_tool", fail_if_replayed)
+    monkeypatch.setattr(scheduled_tool_runner, "_invoke_tool", fail_if_replayed)
 
     response = client.post(_endpoint(ids), json={"run_id": ids["run_id"]})
 

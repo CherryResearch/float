@@ -13,7 +13,7 @@ def add_backend_to_sys_path():
 
 
 def test_openai_realtime_connect_uses_client_secret_flow(monkeypatch):
-    from app.services import livekit_service
+    from app.services.live import openai_realtime
     from app.services.livekit_service import LiveKitService
 
     captured = {}
@@ -39,7 +39,7 @@ def test_openai_realtime_connect_uses_client_secret_flow(monkeypatch):
         captured["timeout"] = timeout
         return DummyResponse()
 
-    monkeypatch.setattr(livekit_service.requests, "post", fake_post)
+    monkeypatch.setattr(openai_realtime.requests, "post", fake_post)
 
     result = LiveKitService(
         {
@@ -78,6 +78,7 @@ def test_openai_realtime_connect_uses_client_secret_flow(monkeypatch):
     }
     assert captured["json"]["session"]["instructions"] == "You are float."
     assert result == {
+        "protocol": "openai-realtime",
         "provider": "openai-realtime",
         "url": "https://api.openai.com/v1/realtime/calls",
         "client_secret": "ephemeral-secret",
@@ -113,7 +114,7 @@ def test_openai_realtime_connect_uses_client_secret_flow(monkeypatch):
 
 
 def test_openai_realtime_connect_accepts_nested_client_secret(monkeypatch):
-    from app.services import livekit_service
+    from app.services.live import openai_realtime
     from app.services.livekit_service import LiveKitService
 
     class DummyResponse:
@@ -133,7 +134,7 @@ def test_openai_realtime_connect_accepts_nested_client_secret(monkeypatch):
             }
 
     monkeypatch.setattr(
-        livekit_service.requests,
+        openai_realtime.requests,
         "post",
         lambda *args, **kwargs: DummyResponse(),
     )
@@ -152,7 +153,7 @@ def test_openai_realtime_connect_accepts_nested_client_secret(monkeypatch):
 
 
 def test_openai_realtime_inherits_stt_and_reasoning_controls(monkeypatch):
-    from app.services import livekit_service
+    from app.services.live import openai_realtime
     from app.services.livekit_service import LiveKitService
 
     captured = {}
@@ -174,7 +175,7 @@ def test_openai_realtime_inherits_stt_and_reasoning_controls(monkeypatch):
         captured["json"] = json
         return DummyResponse()
 
-    monkeypatch.setattr(livekit_service.requests, "post", fake_post)
+    monkeypatch.setattr(openai_realtime.requests, "post", fake_post)
 
     result = LiveKitService(
         {
@@ -200,7 +201,7 @@ def test_openai_realtime_inherits_stt_and_reasoning_controls(monkeypatch):
 
 
 def test_openai_realtime_legacy_model_omits_reasoning_controls(monkeypatch):
-    from app.services import livekit_service
+    from app.services.live import openai_realtime
     from app.services.livekit_service import LiveKitService
 
     captured = {}
@@ -222,7 +223,7 @@ def test_openai_realtime_legacy_model_omits_reasoning_controls(monkeypatch):
         captured["json"] = json
         return DummyResponse()
 
-    monkeypatch.setattr(livekit_service.requests, "post", fake_post)
+    monkeypatch.setattr(openai_realtime.requests, "post", fake_post)
 
     result = LiveKitService(
         {
@@ -250,18 +251,29 @@ def test_livekit_connect_returns_room_token():
             "livekit_url": "ws://localhost:7880",
         }
     )
-    service.generate_token = lambda identity, room: f"token-for:{identity}:{room}"
 
     result = service.connect("user-1", "float")
 
     assert result["provider"] == "livekit"
     assert result["url"] == "ws://localhost:7880"
-    assert result["token"] == "token-for:user-1:float"
+    import jwt
+
+    grant = jwt.decode(
+        result["token"], "secret", algorithms=["HS256"], audience="livekit"
+    )
+    assert grant["iss"] == "api-key"
+    assert grant["sub"] == "user-1"
+    assert grant["video"] == {
+        "room": "float",
+        "roomJoin": True,
+        "canPublish": True,
+        "canSubscribe": True,
+    }
     assert result["runtime"]["provider"] == "livekit"
     assert result["runtime"]["mode"] == "local"
     assert result["response_model"] == ""
     assert result["multimodal_model"] == ""
-    assert "float" in service.rooms
+    assert result["protocol"] == "livekit"
 
 
 def test_local_bridge_connect_returns_runtime_metadata():
@@ -322,7 +334,6 @@ def test_livekit_connect_reports_live_runtime_models():
             "vision_model": "google/paligemma2-3b-pt-224",
         }
     )
-    service.generate_token = lambda identity, room: f"token-for:{identity}:{room}"
 
     result = service.connect("user-1", "float")
 
@@ -361,7 +372,6 @@ def test_livekit_runtime_defaults_multimodal_to_vision_capable_response_model():
             "vision_model": "google/paligemma2-3b-pt-224",
         }
     )
-    service.generate_token = lambda identity, room: f"token-for:{identity}:{room}"
 
     result = service.connect("user-1", "float")
 

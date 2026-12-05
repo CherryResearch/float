@@ -117,6 +117,11 @@ def normalize_capability_scope(value: Any) -> Optional[Dict[str, Any]]:
         "modules": _normalized_modules(value.get("modules") or []),
         "tool_names": tool_names,
         "tool_catalog_sha256": catalog_hash,
+        **(
+            {"explicit_private_history": True}
+            if value.get("explicit_private_history") is True
+            else {}
+        ),
     }
 
 

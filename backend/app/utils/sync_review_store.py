@@ -1,4 +1,5 @@
 import json
+import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional
@@ -6,6 +7,7 @@ from typing import Any, Dict, List, Optional
 from app import config as app_config
 
 REVIEWS_PATH = app_config.DEFAULT_DATABASES_DIR / "sync_reviews.json"
+_WRITE_LOCK = threading.Lock()
 
 
 def _load_state() -> Dict[str, Any]:
@@ -33,7 +35,6 @@ def _now() -> float:
 
 
 def create_review(payload: Dict[str, Any]) -> Dict[str, Any]:
-    state = _load_state()
     now = _now()
     review_id = str(uuid.uuid4())
     review = {
@@ -43,8 +44,10 @@ def create_review(payload: Dict[str, Any]) -> Dict[str, Any]:
         "updated_at": now,
         **dict(payload or {}),
     }
-    state["reviews"][review_id] = review
-    _save_state(state)
+    with _WRITE_LOCK:
+        state = _load_state()
+        state["reviews"][review_id] = review
+        _save_state(state)
     return review
 
 
@@ -55,14 +58,37 @@ def get_review(review_id: str) -> Optional[Dict[str, Any]]:
 
 
 def update_review(review_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    state = _load_state()
-    review = state.get("reviews", {}).get(str(review_id or "").strip())
-    if not isinstance(review, dict):
-        return None
-    next_review = {**review, **dict(updates or {}), "updated_at": _now()}
-    state["reviews"][review_id] = next_review
-    _save_state(state)
-    return next_review
+    with _WRITE_LOCK:
+        state = _load_state()
+        review = state.get("reviews", {}).get(str(review_id or "").strip())
+        if not isinstance(review, dict):
+            return None
+        next_review = {**review, **dict(updates or {}), "updated_at": _now()}
+        state["reviews"][review_id] = next_review
+        _save_state(state)
+        return next_review
+
+
+def review_is_pending(review: Dict[str, Any]) -> bool:
+    status = str(review.get("status") or "").strip().lower()
+    return status in {"", "pending"}
+
+
+def dismiss_reviews(review_ids: List[str]) -> int:
+    """Hide decided reviews from the inbox, preserving the decision and its date."""
+    with _WRITE_LOCK:
+        state = _load_state()
+        dismissed = 0
+        for review_id in review_ids:
+            review = state["reviews"].get(review_id)
+            if not isinstance(review, dict) or review.get("inbox_dismissed"):
+                continue
+            if not review_is_pending(review):
+                review["inbox_dismissed"] = True
+                dismissed += 1
+        if dismissed:
+            _save_state(state)
+        return dismissed
 
 
 def list_reviews(

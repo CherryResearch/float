@@ -5,7 +5,11 @@ import sqlite3
 import time
 from datetime import date, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Dict, Optional, Union
+
+from . import memory_versions
+from .file_lock import file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -77,12 +81,39 @@ def _ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+def _sqlite_item(value: Any) -> dict:
+    return value if isinstance(value, dict) else {"value": value}
+
+
+def same_snapshot_item(left: Any, right: Any) -> bool:
+    if left is right:
+        return True
+    if left != right:
+        return False
+    # Rows with equal timestamps can still differ by a JSON type in their wording.
+    left_value = left.get("value") if isinstance(left, dict) else left
+    right_value = right.get("value") if isinstance(right, dict) else right
+    return left_value is right_value or memory_versions.same_wording(
+        left_value, right_value
+    )
+
+
+def _decode_sqlite_item(payload: str) -> dict:
+    try:
+        return _sqlite_item(json.loads(payload))
+    except (TypeError, ValueError):
+        return {"value": payload}
+
+
 def _load_sqlite(target: Path) -> Dict[str, Any]:
     if not target.exists():
         legacy = LEGACY_MEMORY_FILE
         if legacy.exists():
             legacy_data = _load_json(legacy)
             if legacy_data:
+                legacy_data = {
+                    key: _sqlite_item(value) for key, value in legacy_data.items()
+                }
                 _save_sqlite(legacy_data, target)
                 return legacy_data
         legacy_sqlite = LEGACY_MEMORY_SQLITE
@@ -98,14 +129,7 @@ def _load_sqlite(target: Path) -> Dict[str, Any]:
             _ensure_sqlite_schema(conn)
             cur = conn.execute("SELECT key, payload FROM memories")
             for key, payload in cur.fetchall():
-                try:
-                    value = json.loads(payload)
-                except Exception:
-                    value = payload
-                if isinstance(value, dict):
-                    data[str(key)] = value
-                else:
-                    data[str(key)] = {"value": value}
+                data[str(key)] = _decode_sqlite_item(payload)
     except Exception as exc:
         logger.warning("memory_store.load: failed to read %s (%s)", target, exc)
     return data
@@ -118,31 +142,116 @@ def _safe_float(value: Any) -> Optional[float]:
         return None
 
 
-def _save_json(store: Dict[str, Any], target: Path) -> None:
-    tmp_path = target.with_suffix(target.suffix + ".tmp")
+def _merge_json_edits(store, previous, target):
     try:
-        with tmp_path.open("w", encoding="utf-8") as f:
-            json.dump(store, f, indent=2, default=_default_serializer)
-        tmp_path.replace(target)
+        with target.open(encoding="utf-8") as stream:
+            current = json.load(stream)
+    except FileNotFoundError:
+        current = {}
+    if not isinstance(current, dict):
+        raise ValueError("Expected an object in the existing JSON memory store.")
+
+    # Compare the actual JSON representation. This covers datetime values and
+    # preserves distinctions such as false versus the number zero.
+    def encoded(items, key):
+        if key not in items:
+            return None
+        return json.dumps(items[key], sort_keys=True, default=_default_serializer)
+
+    changed = False
+    for key in previous.keys() | store.keys():
+        before = encoded(previous, key)
+        if encoded(store, key) == before:
+            continue
+        if encoded(current, key) != before:
+            raise MemoryWriteConflict(
+                "This memory changed on disk. Reload it before editing."
+            )
+        changed = True
+        if key in store:
+            current[key] = store[key]
+        else:
+            del current[key]
+    return current if changed else None
+
+
+def _save_json(
+    store: Dict[str, Any], target: Path, *, previous=None, checked=False
+) -> None:
+    tmp_path = None
+    try:
+        with file_lock(target.with_name(f".{target.name}.lock")):
+            output = (
+                store
+                if previous is None
+                else _merge_json_edits(store, previous, target)
+            )
+            if output is None:
+                return
+            with NamedTemporaryFile(
+                mode="w",
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                encoding="utf-8",
+                delete=False,
+            ) as stream:
+                tmp_path = Path(stream.name)
+                json.dump(output, stream, indent=2, default=_default_serializer)
+                stream.flush()
+                os.fsync(stream.fileno())
+            tmp_path.replace(target)
     except Exception as exc:
         logger.warning("memory_store.save: failed to persist %s (%s)", target, exc)
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except Exception:
-            pass
+        if checked or previous is not None:
+            raise
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning(
+                    "memory_store.save: failed to remove temporary file %s", tmp_path
+                )
 
 
-def _save_sqlite(store: Dict[str, Any], target: Path) -> None:
+def _save_sqlite(
+    store: Dict[str, Any], target: Path, *, source_edit=None, rename=None, previous=None
+) -> None:
     change_counts: Dict[str, int] = {}
     try:
         with sqlite3.connect(str(target)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             _ensure_sqlite_schema(conn)
             cur = conn.execute("SELECT key, payload FROM memories")
             existing_payloads = {str(row[0]): str(row[1]) for row in cur.fetchall()}
             existing = set(existing_payloads)
             incoming = {str(key) for key in store.keys()}
             stale = existing - incoming
+            writes = incoming
+            if previous is not None:
+                # A manager owns edits since its last snapshot. Another process may
+                # have saved unrelated memories and their private revisions meanwhile.
+                stale = set(previous) - incoming
+                writes = {
+                    key
+                    for key in incoming
+                    if key not in previous
+                    or not same_snapshot_item(store[key], previous[key])
+                }
+                for key in writes | stale:
+                    if (key in previous) != (key in existing) or (
+                        key in previous
+                        and not same_snapshot_item(
+                            _decode_sqlite_item(existing_payloads[key]),
+                            _sqlite_item(previous[key]),
+                        )
+                    ):
+                        raise MemoryWriteConflict(
+                            "This memory changed on disk. Reload it before editing."
+                        )
+            if rename:
+                memory_versions.move(conn, *rename)
             if stale:
                 conn.executemany(
                     "DELETE FROM memories WHERE key = ?",
@@ -153,6 +262,8 @@ def _save_sqlite(store: Dict[str, Any], target: Path) -> None:
             serialized_payloads: Dict[str, str] = {}
             for key, item in store.items():
                 key_str = str(key)
+                if key_str not in writes:
+                    continue
                 payload = json.dumps(item, indent=2, default=_default_serializer)
                 serialized_payloads[key_str] = payload
                 if isinstance(item, dict):
@@ -162,6 +273,11 @@ def _save_sqlite(store: Dict[str, Any], target: Path) -> None:
                     created_at = now
                     updated_at = now
                 rows.append((key_str, payload, created_at, updated_at))
+            from app.services.memory_consolidation import selection_scopes_for_write
+
+            selection_scopes = selection_scopes_for_write(
+                conn, serialized_payloads, existing_payloads, now
+            )
             conn.executemany(
                 """
                 INSERT INTO memories (key, payload, created_at, updated_at)
@@ -173,16 +289,33 @@ def _save_sqlite(store: Dict[str, Any], target: Path) -> None:
                 """,
                 rows,
             )
+            for scope, key in selection_scopes:
+                if conn.execute(
+                    "INSERT OR IGNORE INTO temporal_inputs VALUES(?,?)", (scope, key)
+                ).rowcount:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO temporal_dirty VALUES(?)", (scope,)
+                    )
+            if source_edit is not None:
+                prior_payload = existing_payloads.get(source_edit[0])
+                memory_versions.append(
+                    conn,
+                    target,
+                    *source_edit,
+                    _decode_sqlite_item(prior_payload)
+                    if prior_payload is not None
+                    else None,
+                )
             conn.commit()
-            created = incoming - existing
+            created = writes - existing
             updated = {
                 key
-                for key in incoming & existing
+                for key in writes & existing
                 if existing_payloads.get(key) != serialized_payloads.get(key)
             }
             change_counts = {
                 "before_count": len(existing),
-                "after_count": len(incoming),
+                "after_count": len(existing - stale | writes),
                 "created_count": len(created),
                 "updated_count": len(updated),
                 "deleted_count": len(stale),
@@ -190,6 +323,8 @@ def _save_sqlite(store: Dict[str, Any], target: Path) -> None:
             }
     except Exception as exc:
         logger.warning("memory_store.save: failed to persist %s (%s)", target, exc)
+        if source_edit is not None or rename is not None or previous is not None:
+            raise
         return
     if change_counts.get("changed_count"):
         _record_content_free_write_event(target, change_counts)
@@ -245,13 +380,31 @@ def load(path: Optional[PathLike] = None) -> Dict[str, Any]:
     return _load_json(target)
 
 
-def save(store: Dict[str, Any], path: Optional[PathLike] = None) -> None:
+class MemoryWriteConflict(ValueError):
+    """Another writer already changed this memory since it was loaded."""
+
+
+def save(
+    store: Dict[str, Any],
+    path: Optional[PathLike] = None,
+    *,
+    source_edit=None,
+    rename=None,
+    previous=None,
+) -> None:
     """Persist the provided memory store snapshot to disk atomically."""
     target = resolve_path(path)
     if _is_sqlite_path(target):
-        _save_sqlite(store, target)
+        _save_sqlite(
+            store, target, source_edit=source_edit, rename=rename, previous=previous
+        )
     else:
-        _save_json(store, target)
+        _save_json(
+            store,
+            target,
+            previous=previous,
+            checked=source_edit is not None or rename is not None,
+        )
 
 
 def _default_serializer(obj: Any) -> Any:

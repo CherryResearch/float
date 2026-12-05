@@ -4,6 +4,7 @@ import copy
 import base64
 import importlib.util
 import io
+from contextlib import nullcontext
 from difflib import get_close_matches
 from collections import deque
 import hashlib
@@ -28,17 +29,13 @@ from urllib.parse import quote, urlparse
 
 from app import config as app_config, hooks
 from app.agent_workflows import (
-    AgentProvenance,
-    HandoffArtifact,
     build_agent_provenance,
     build_handoff_artifact,
-    build_task_handoff,
     build_workflow_metadata,
     controls_for_status,
     merge_agent_payload,
 )
 from app import tools
-from app.agents.engine import get_engine
 from app.models import ChatRequest, ChatResponse, Attachment, ComputerConfig
 from app.models import ModelContext as ContextSchema
 from app.models import Tool
@@ -51,10 +48,7 @@ from app.services import (
     CaptureService,
     ComputerService,
     LangExtractService,
-    LiveKitService,
-    STTService,
     LLMService,
-    TTSService,
     get_capture_service,
     get_computer_service,
 )
@@ -66,7 +60,8 @@ from app.services import (
     parse_google_calendar,
     parse_ics,
 )
-from app.services.livekit_service import (
+from app.services.live.session import LiveSessionService, normalize_stream_backend
+from app.services.live.openai_realtime import (
     DEFAULT_REALTIME_CONNECT_URL,
     DEFAULT_REALTIME_MODEL,
     DEFAULT_REALTIME_SESSION_URL,
@@ -79,7 +74,25 @@ from app.services.rag_provider import (
     ingest_calendar_event as _ingest_calendar_event,
     update_cached_config as _update_rag_config,
 )
-from app.services import privacy_filter_service
+from app.services import privacy_filter_service, soul_store
+from app.tools import soul as soul_tool
+from app.services.graph_memory_recall import graph_hit_is_current, graph_memory_matches
+from app.services.recall_approval import check_recall_review, private_preview_source
+from app.services.current_text_recall import (
+    local_preview_index,
+    collect_text_candidates,
+    group_source_candidates,
+    rank_text_among_images,
+)
+from app.services.recall_ranking import (
+    add_supporting_source,
+    memory_key_from_meta,
+    memory_retrieval_value,
+    recall_terms,
+    recall_word_score,
+)
+from app.services.reviewed_recall import reviewed_relationship
+from app.services.temporal_recall import current_source_states, has_reviewed_predecessor
 from app.utils.privacy_policy import (
     DataPolicy,
     PrivacyCleanupError,
@@ -132,14 +145,25 @@ from app.provider_transports.openai_responses_ws import (
     extract_response_text as _extract_responses_visible_text,
 )
 from app.routes_graph import router as graph_router
+from app.memory_consolidation_job_routes import memory_console_record
+from app.routes_memory_consolidation import router as memory_consolidation_router
+from app.services.memory_consolidation import MemoryConsolidation
 from app.routers import device_sync as device_sync_routes
 from app.routers.model_catalog import router as model_catalog_router
 from app.routers import model_filesystem as model_filesystem_routes
 from app.routers.model_jobs import router as model_jobs_router
 from app.routers.provider import ProviderControlRequest, create_provider_router
+from app.routers.provider import (
+    resolve_provider_for_request as _resolve_provider_for_request,
+)
+from app.routers.workspace_files import router as workspace_files_router
+from app.routers.soul import router as soul_router
+from app.routers.voice import router as voice_router
 from app.services import model_download_service
 from app.tasks import (
-    process_livekit_audio,
+    RETIRED_CHAIN_TASK_NAMES,
+    TASK_CHAIN_RETIRED,
+    celery_app,
     rehydrate_memories as rehydrate_memories_task,
 )
 from app.hooks_auto_title import consume_pending_title
@@ -162,11 +186,16 @@ from app.utils import (
     user_settings,
 )
 from app.utils.knowledge_store import KnowledgeStore
+from app.utils.memory_store import MemoryWriteConflict
+from app.utils.model_identity import (
+    model_identities_match as _model_identities_match,
+    normalize_model_identity as _normalize_model_identity,
+)
 from app.utils.push import can_send_push, send_web_push, vapid_config
 from app.utils.device_visibility import (
-    classify_host,
-    client_host,
-    is_trusted_frontend_proxy,
+    is_local_control_request as _is_local_control_request,
+    is_private_memory_request,
+    require_local_control as _require_local_control,
 )
 from app.utils.attachment_media import build_attachment_media_descriptor
 from app.utils.attachment_metadata import (
@@ -198,7 +227,6 @@ from app.utils.blob_store import (
     resolve_managed_path,
     BLOBS_DIR,
 )
-from celery.result import AsyncResult
 from app.utils.hardware import torch_cuda_diagnostics
 from app.utils.tokenizer import CustomTokenizer
 from app.workflow_profiles import (
@@ -234,7 +262,9 @@ from app.workflow_scope import (
 from app.tool_policies import (
     WORKFLOW_LIVE,
     WORKFLOW_TEXT,
+    RECALL_TOOLS,
     approval_allows_auto_for_tool,
+    recall_requires_review,
     normalize_tool_policies,
     normalize_tool_workflow,
     tool_allowed_in_workflow,
@@ -313,6 +343,7 @@ from fastapi import (
     Form,
     Query,
     Request,
+    Response,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
@@ -353,7 +384,11 @@ from app.utils.metrics import (
     llm_generate_requests_total,
     llm_generate_duration_seconds,
 )
-from app.services import memory_graph_service, threads_service
+from app.services import (
+    memory_graph_service,
+    private_memory_investigation,
+    threads_service,
+)
 from config import load_model_catalog
 from workers.multimodal import (
     get_shared_vision_captioner,
@@ -446,14 +481,14 @@ def _context_schema_to_service_context(context: Any) -> ServiceContext:
 
 router = APIRouter()
 router.include_router(graph_router)
+router.include_router(workspace_files_router)
+router.include_router(soul_router)
+router.include_router(memory_consolidation_router)
 router.include_router(model_catalog_router)
 router.include_router(model_jobs_router)
+router.include_router(voice_router)
 llm_service = LLMService()
-livekit_service = LiveKitService(app_config.load_config())
-engine = get_engine()
 langextract_service = LangExtractService("Extract conversation data", [])
-tts_service = TTSService()
-stt_service = STTService()
 provider_manager = LocalProviderManager(
     lambda: llm_service.config if isinstance(llm_service.config, dict) else {}
 )
@@ -676,39 +711,6 @@ def _response_status_value(metadata: Dict[str, Any]) -> str:
     return "complete"
 
 
-def _normalize_model_identity(value: Any) -> str:
-    raw = str(value or "").strip().lower()
-    if not raw:
-        return ""
-    canonical = str(resolve_model_alias(raw) or raw).strip().lower()
-    for prefix in (
-        "openai/",
-        "google/",
-        "meta/",
-        "microsoft/",
-        "anthropic/",
-        "local/",
-        "server/",
-    ):
-        if canonical.startswith(prefix):
-            canonical = canonical.split("/", 1)[1]
-    if provider_manager.is_provider_marker(canonical):
-        return ""
-    return re.sub(r"[^a-z0-9]+", "", canonical)
-
-
-def _model_identities_match(requested: Any, received: Any) -> bool:
-    normalized_requested = _normalize_model_identity(requested)
-    normalized_received = _normalize_model_identity(received)
-    if not normalized_requested or not normalized_received:
-        return False
-    if normalized_requested == normalized_received:
-        return True
-    return normalized_requested.startswith(
-        normalized_received
-    ) or normalized_received.startswith(normalized_requested)
-
-
 def _apply_model_mismatch_error(
     metadata: Dict[str, Any],
     *,
@@ -818,6 +820,25 @@ def _validated_data_destination(value: Any) -> Optional[Dict[str, Any]]:
     return {**value, "allow_remote_query": policy.allow_remote_query}
 
 
+def _chat_inference_options(
+    request: Request, destination: Dict[str, Any], session_id: str
+) -> Dict[str, Any]:
+    external = destination["external"]
+    options: Dict[str, Any] = {
+        "_data_policy": DataPolicy(
+            external=external, allow_remote_query=destination["allow_remote_query"]
+        )
+    }
+    if is_private_memory_request(request):
+        excerpt, local_only = soul_store.chat_excerpt(hosted=external)
+        if excerpt:
+            options["_soul_excerpt"] = excerpt
+            # Future replies and summaries can quote a device-only voice note.
+            if local_only:
+                conversation_store.mark_graph_local_only(session_id)
+    return options
+
+
 def _record_tool_data_policy(
     app,
     request_id: Any,
@@ -863,6 +884,7 @@ def _trusted_tool_data_policy(
     message_id: Any,
     *,
     completed: bool = False,
+    for_soul_approval: bool = False,
 ) -> Optional[Dict[str, Any]]:
     registry = getattr(app.state, "tool_data_policies", None)
     receipt = registry.get(str(request_id)) if isinstance(registry, dict) else None
@@ -881,11 +903,18 @@ def _trusted_tool_data_policy(
         return None
     if completed and receipt.get("completed") is not True:
         return None
-    return _validated_data_destination(receipt.get("destination"))
+    destination = _validated_data_destination(receipt.get("destination"))
+    if destination is not None and not for_soul_approval:
+        destination.pop("soul_approval", None)
+    return destination
 
 
-def _query_rag_for_destination(service, text: str, *, top_k: int, policy: DataPolicy):
+def _query_rag_for_destination(
+    service, text: str, *, top_k: int, policy: DataPolicy, chat_text: bool = False
+):
     with data_policy_scope(policy):
+        if chat_text and callable(getattr(service, "query_for_chat", None)):
+            return service.query_for_chat(text, top_k=top_k)
         return service.query(text, top_k=top_k)
 
 
@@ -927,7 +956,7 @@ def _require_local_graph_results(
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    "This conversation contains local-only graph.query results. "
+                    "This conversation contains local-only graph.query results or private voice context. "
                     "Continue with a local model or start a new conversation "
                     "without these results."
                 ),
@@ -1050,6 +1079,67 @@ def _require_external_safe_recall_history(
                 [{"name": "recall", "status": "invoked"}],
                 destination,
             )
+
+
+async def _read_private_history_for_turn(
+    request, investigation, destination, *, lookup=None
+):
+    name = private_memory_investigation.TOOL
+    user = request.headers.get("X-User", "anonymous")
+    try:
+        manager = request.app.state.memory_manager
+        if name not in manager.tools:
+            raise ValueError("History lookup is unavailable.")
+        policy = policy_for_destination(destination["mode"], destination["endpoint"])
+        if investigation.reviewed_anchor and not await asyncio.to_thread(
+            has_reviewed_predecessor, manager._store_path, investigation.reviewed_anchor
+        ):
+            return {"results": [], "incomplete": False, "scope_changed": True}
+        if investigation.question and not investigation.args:
+            # Resolve a current source after approval. Never feed a whole question
+            # to literal history search or use the unrelated recent-key suggestions.
+            if manager.tools.get("recall") is not tools.memory.recall:
+                raise ValueError("The current recall store is unavailable.")
+            current_args = {"key": investigation.question, "include_source_ref": True}
+            with tools.memory.owner_reviewed_recall():
+                current = await run_in_threadpool(
+                    manager.invoke_tool,
+                    "recall",
+                    user=user,
+                    signature=generate_signature(user, "recall", current_args),
+                    _action_context=destination,
+                    **current_args,
+                )
+            current = current if isinstance(current, dict) else {}
+            hits = [current, *current.get("matches", [])]
+            for hit in hits:
+                ref = hit.get("source_ref") if isinstance(hit, dict) else None
+                if (
+                    isinstance(ref, dict)
+                    and set(ref) == {"key"}
+                    and not hit.get("error")
+                ):
+                    investigation.args = {"key": ref["key"]}
+                    break
+            if not investigation.args:
+                return {"results": [], "incomplete": False, "source_unresolved": True}
+        _, args = normalize_and_sanitize_tool_args(
+            name, investigation.args if lookup is None else lookup
+        )
+        with tools.memory_history.owner_history_store(
+            manager._store_path
+        ), data_policy_scope(policy):
+            return await run_in_threadpool(
+                tools.memory_history.search_memory_history,
+                user=user,
+                signature=generate_signature(user, name, args),
+                **args,
+            )
+    except Exception:
+        # Transport and parsing errors can include the user's literal query.
+        raise HTTPException(
+            409, "The private history search could not be completed."
+        ) from None
 
 
 async def _invoke_registered_tool_in_thread(
@@ -2847,6 +2937,10 @@ def _normalize_tool_args_for_proposal(name: str, args: Any) -> Dict[str, Any]:
         return sanitize_args(candidate)
 
 
+def _is_memory_graph_lookup(name: str, args: Any) -> bool:
+    return name == "graph.query" and isinstance(args, dict) and "memory_key" in args
+
+
 def _tool_signature(name: str, args: Dict[str, Any]) -> Optional[str]:
     normalized_name = _normalize_tool_name(name)
     if not normalized_name:
@@ -3119,6 +3213,20 @@ def _compact_tool_result_text(value: Any, limit: int = 160) -> Optional[str]:
     if len(compact) > limit:
         return compact[: max(0, limit - 3)].rstrip() + "..."
     return compact
+
+
+def _recall_value_outcome_excerpt(result: Any) -> Optional[str]:
+    if _tool_result_has_error(result):
+        return None
+    data = _wrapped_tool_result_payload(result)
+    value = data.get("value")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    source = data.get("source_ref")
+    source_key = source.get("key") if isinstance(source, dict) else None
+    key = source_key or data.get("resolved_key") or data.get("key")
+    prefix = f"{_compact_tool_result_text(key, limit=40)}: " if key else ""
+    return _compact_tool_result_text(prefix + value)
 
 
 def _balanced_name_preview(names: list[str], *, limit: int = 8) -> list[str]:
@@ -3647,11 +3755,32 @@ def _tool_recovery_hint_payload(
     }
     if isinstance(args_value, dict) and args_value:
         recovery_args["failed_args"] = args_value
+    capability = _fallback_tool_capability_payload(normalized_name)
+    recovery_message = (
+        "Call help with {} for a tool list; add failed_* only if you want "
+        "this error echoed as a compact breadcrumb."
+    )
+    required_args = capability.get("required_args") or []
+    if capability.get("arguments"):
+        # A known tool failed: show its schema instead of restarting discovery.
+        recovery_args.update(
+            tool_name=normalized_name, detail="rich", include_schema=True
+        )
+        required_text = (
+            f" Required arguments: {', '.join(required_args)}." if required_args else ""
+        )
+        recovery_message = (
+            f"Review the error from {normalized_name}.{required_text} "
+            "Use the supplied help call only if the argument shape is unclear. "
+            "Correct missing or invalid arguments before retrying. Do not invent "
+            "missing content, repeat completed calls, or retry a write whose "
+            "effects are uncertain without checking its outcome."
+        )
     return {
         "failed_call": f"{call_text} -> {compact_error}",
         "recovery_tool": "help",
         "recovery_args": recovery_args,
-        "recovery_message": "Call help with {} for a tool list; add failed_* only if you want this error echoed as a compact breadcrumb.",
+        "recovery_message": recovery_message,
     }
 
 
@@ -3918,6 +4047,164 @@ def _tool_prompt_json_value(
     return _inner(value, 0)
 
 
+def _recall_result_for_prompt(result: Any, max_hits: int, max_string: int) -> Any:
+    """Shorten the evidence while keeping each ranked hit paired with its exact identifier."""
+
+    def shorten(value):
+        return _tool_prompt_json_value(value, max_items=max_hits, max_string=max_string)
+
+    data = _wrapped_tool_result_payload(result)
+    groups = ("matches", "image_matches", "suggestions_detail")
+    if not ("source_ref" in data or any(field in data for field in groups)):
+        return shorten(result)
+
+    def evidence(row):
+        # IDs can be longer than the excerpt budget. Shortening one changes
+        # which record a directed follow-up requests.
+        identifiers = ("source_ref", "key", "id", "source", "content_hash", "url")
+        fields = ("value", "match", "kind", "snippet", "caption", "filename", "score")
+        hit = {field: row[field] for field in identifiers if row.get(field) is not None}
+        hit.update({field: shorten(row[field]) for field in fields if field in row})
+        if not hit.get("snippet"):
+            for field in ("excerpt", "text"):
+                if isinstance(row.get(field), str) and row[field]:
+                    hit[field] = shorten(row[field])
+                    break
+        support = row.get("supporting_source")
+        if isinstance(support, dict):
+            hit["supporting_source"] = {
+                "anchor_ref": support.get("anchor_ref"),
+                "source_ref": support.get("source_ref"),
+                "excerpt": shorten(support.get("excerpt")),
+            }
+            if support.get("doc_id"):
+                hit["supporting_source"]["doc_id"] = support["doc_id"]
+        return hit
+
+    compact = evidence(data)
+    for field in (
+        "query",
+        "mode",
+        "error",
+        "requested_key",
+        "resolved_key",
+        "lookup_status",
+        "unavailable_sources",
+    ):
+        if field in data:
+            compact[field] = data[field]
+    for field in groups:
+        rows = data.get(field)
+        if not isinstance(rows, list):
+            continue
+        compact[field] = [
+            evidence(row) for row in rows[:max_hits] if isinstance(row, dict)
+        ]
+        if len(rows) > max_hits:
+            compact[field + "_omitted"] = len(rows) - max_hits
+    if not data.get("suggestions_detail"):
+        for field in ("suggestions", "recent_keys"):
+            if data.get(field):
+                compact[field] = data[field][:max_hits]
+    if data is result:
+        return compact
+    return {**{k: v for k, v in result.items() if k != "data"}, "data": compact}
+
+
+def _file_result_for_prompt(
+    name: str, result: Any, max_entries: int, max_string: int
+) -> Any:
+    """Keep usable paths and paging state together when file evidence is shortened."""
+    if not isinstance(result, dict):
+        return _tool_prompt_json_value(result, max_string=max_string)
+    if isinstance(result.get("data"), str):
+        # Older saved file outcomes wrapped their text directly in data.
+        return _tool_prompt_json_value(result, max_string=max_string)
+    data = _wrapped_tool_result_payload(result)
+    compact = {
+        key: data[key]
+        for key in (
+            "path",
+            "scope",
+            "count",
+            "truncated",
+            "truncated_by",
+            "recursive",
+            "include_hidden",
+            "name_contains",
+            "offset",
+            "next_offset",
+            "next_call",
+            "start_line",
+            "start_column",
+            "end_line",
+            "total_lines",
+            "has_more",
+            "next_start_line",
+            "next_start_column",
+        )
+        if key in data
+    }
+    for key in ("ok", "status", "error", "detail", "message"):
+        if key in data:
+            compact[key] = _tool_prompt_json_value(data[key], max_string=max_string)
+    if name == "list_dir" and isinstance(data.get("entries"), list):
+        rows = data["entries"]
+        compact["entries"] = [
+            {key: row[key] for key in ("read_path", "type") if key in row}
+            for row in rows[:max_entries]
+            if isinstance(row, dict)
+        ]
+        compact["entries_omitted"] = len(rows) - len(compact["entries"])
+        if compact["entries_omitted"] and isinstance(data.get("path"), str):
+            # A provider-shortened page must not jump past entries it never saw.
+            compact["prompt_next_call"] = {
+                "tool": "list_dir",
+                "args": {
+                    "path": data["path"],
+                    "workspace_only": data.get("scope") == "workspace",
+                    "recursive": bool(data.get("recursive")),
+                    "include_hidden": bool(data.get("include_hidden")),
+                    "name_contains": data.get("name_contains", ""),
+                    "offset": int(data.get("offset") or 0) + len(compact["entries"]),
+                    "max_entries": min(max(len(rows), 1), 200),
+                },
+            }
+    text_field = "text" if isinstance(data.get("text"), str) else "content"
+    if name == "read_file" and isinstance(data.get(text_field), str):
+        text = data[text_field]
+        compact[text_field] = text
+        if len(text) > max_string:
+            marker = "\n... [content omitted] ...\n"
+            available = max_string - len(marker)
+            head_count = (available + 1) // 2 if available > 1 else max_string
+            tail_count = available - head_count if available > 1 else 0
+            head = text[:head_count]
+            compact[text_field] = (
+                head + marker + text[-tail_count:] if tail_count else head
+            )
+            compact["text_omitted_chars"] = len(text) - head_count - tail_count
+            start = data.get("start_line")
+            if isinstance(start, int) and not isinstance(start, bool):
+                # Page from the head only; the tail must not skip the omitted middle.
+                compact["prompt_next_start_line"] = start + head.count("\n")
+                column = data.get("start_column", 1)
+                column = column if isinstance(column, int) and column > 0 else 1
+                compact["prompt_next_start_column"] = (
+                    len(head.rsplit("\n", 1)[-1]) + 1
+                    if "\n" in head
+                    else column + len(head)
+                )
+    if data is result:
+        return compact
+    wrapper = {
+        key: _tool_prompt_json_value(result[key], max_string=max_string)
+        for key in ("ok", "status", "error", "detail", "message")
+        if key in result
+    }
+    return {**wrapper, "data": compact}
+
+
 def _tool_events_prompt_payload(
     tool_events: Any,
     *,
@@ -3944,12 +4231,35 @@ def _tool_events_prompt_payload(
                 max_items=max_items,
                 max_string=min(max_string, 800),
             )
+            if name in {"list_dir", "read_file"}:
+                entry["args"] = {
+                    key: args[key]
+                    for key in (
+                        "path",
+                        "workspace_only",
+                        "recursive",
+                        "include_hidden",
+                        "max_entries",
+                        "start_line",
+                        "line_count",
+                        "max_chars",
+                    )
+                    if key in args
+                }
         menu_payload = _tool_menu_prompt_payload(name, tool.get("result"))
         if menu_payload is not None:
             entry["result"] = _tool_prompt_json_value(
                 menu_payload,
                 max_items=max_items,
                 max_string=max_string,
+            )
+        elif name == "recall" and "result" in tool:
+            entry["result"] = _recall_result_for_prompt(
+                tool["result"], max_items, max_string
+            )
+        elif name in {"list_dir", "read_file"} and "result" in tool:
+            entry["result"] = _file_result_for_prompt(
+                name, tool["result"], max_items, max_string
             )
         elif "result" in tool:
             entry["result"] = _tool_prompt_json_value(
@@ -3966,6 +4276,54 @@ def _tool_events_prompt_payload(
         if entry:
             payload.append(entry)
     return payload
+
+
+def _bounded_file_tool_prompt_payload(
+    tool_events: Any, budget: int
+) -> tuple[list, int]:
+    """Spend a tight budget on the latest file outcome before older tool history."""
+    events = _tool_entries(tool_events)
+    latest_file = max(
+        index
+        for index, tool in enumerate(events)
+        if _tool_entry_name(tool) in {"list_dir", "read_file"}
+    )
+    order = [latest_file] + [
+        index for index in reversed(range(len(events))) if index != latest_file
+    ]
+    selected: dict[int, dict[str, Any]] = {}
+
+    def fits(index, candidate):
+        trial = {**selected, index: candidate}
+        encoded = json.dumps(
+            [trial[key] for key in sorted(trial)],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return len(encoded) <= budget
+
+    for index in order:
+        tool = events[index]
+        for max_items, max_string in ((12, 1600), (12, 400), (4, 160), (1, 80)):
+            candidates = _tool_events_prompt_payload(
+                [tool], max_items=max_items, max_string=max_string
+            )
+            if not candidates:
+                break
+            candidate = candidates[0]
+            if fits(index, candidate):
+                selected[index] = candidate
+                break
+        else:
+            # Never turn a long path into a different, invented callable path.
+            candidate = {
+                "name": _tool_entry_name(tool),
+                "status": _tool_resolution_status(tool.get("status")),
+                "note": "Result omitted from this prompt; it is not an empty result.",
+            }
+            if fits(index, candidate):
+                selected[index] = candidate
+    return [selected[key] for key in sorted(selected)], len(events) - len(selected)
 
 
 DEFAULT_TOOL_RESULT_PROMPT_CHAR_BUDGET = 4000
@@ -4086,6 +4444,10 @@ def _tool_events_prompt_text(
         return "\n\n".join(sections)
 
     lines = _tool_events_prompt_lines(tool_events)
+    has_file_results = any(
+        _tool_entry_name(tool) in {"list_dir", "read_file"}
+        for tool in _tool_entries(tool_events)
+    )
     payload_budget = _tool_result_prompt_char_budget(
         model=model,
         mode=mode,
@@ -4098,8 +4460,29 @@ def _tool_events_prompt_text(
         sections.append(
             "Discovery found tool or schema information. If it identifies the target and arguments are available, call the target tool next."
         )
+    if any(
+        _tool_entry_name(event) == "recall"
+        and _tool_resolution_status(event.get("status")) == "invoked"
+        for event in _tool_entries(tool_events)
+    ):
+        sections.append(
+            "Ground the answer in the returned memory value or matching source excerpt. "
+            "Use source_ref.key for a memory and the document ID or source for a knowledge hit. "
+            "Suggested keys are candidates for another lookup. An empty lookup leaves the fact unresolved."
+        )
     if lines:
         sections.append("Summary:\n" + "\n".join(f"- {line}" for line in lines))
+    if has_file_results:
+        sections.append(
+            "For file entries, pass the exact read_path as path to read_file for a file "
+            "or list_dir for a directory (workspace_only=false). Do not guess filenames. "
+            "truncated or entries_omitted means the listing is incomplete; use "
+            "name_contains to find a filename, or follow prompt_next_call when "
+            "present, otherwise next_call, for the next page. "
+            "For shortened file text, use prompt_next_start_line and "
+            "prompt_next_start_column when present, otherwise follow next_call "
+            "(or next_start_line for older results)."
+        )
     raw_payload = ""
     payload: list[dict[str, Any]] = []
     for max_items, max_string in (
@@ -4121,8 +4504,28 @@ def _tool_events_prompt_text(
         raw_payload = candidate_text
         if len(candidate_text) <= payload_budget:
             break
+        if has_file_results:
+            payload, omitted_events = _bounded_file_tool_prompt_payload(
+                tool_events, payload_budget
+            )
+            raw_payload = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            if omitted_events:
+                sections.append(
+                    f"{omitted_events} tool event(s) omitted from the JSON budget."
+                )
+            break
+    if (
+        payload
+        and len(raw_payload) > payload_budget
+        and any(entry.get("name") == "recall" for entry in payload)
+    ):
+        # Keep the highest-ranked hits when verbose metadata or several tools
+        # fill a small model's continuation budget.
+        payload = _tool_events_prompt_payload(tool_events, max_items=1, max_string=100)
+        raw_payload = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     if payload and len(raw_payload) > payload_budget:
         minimal_payload = []
+        originals = []
         for tool in _tool_entries(tool_events):
             minimal_entry: dict[str, Any] = {}
             name = _tool_entry_name(tool)
@@ -4131,14 +4534,35 @@ def _tool_events_prompt_text(
                 minimal_entry["name"] = name
             if status:
                 minimal_entry["status"] = status
+            if name == "recall" and status == "invoked":
+                minimal_entry[
+                    "note"
+                ] = "Recall evidence exceeded this prompt's budget. Narrow the lookup."
             if minimal_entry:
                 minimal_payload.append(minimal_entry)
+                originals.append(tool)
         while minimal_payload:
             raw_payload = json.dumps(minimal_payload, ensure_ascii=False, indent=2)
             if len(raw_payload) <= payload_budget:
                 break
             minimal_payload.pop()
         payload = minimal_payload
+        # Another tool's long result should not displace an attributable hit
+        # that fits alongside the remaining status records.
+        for entry, original in zip(payload, originals):
+            if entry.get("name") != "recall" or "note" not in entry:
+                continue
+            candidate = {
+                **entry,
+                "result": _recall_result_for_prompt(original.get("result"), 1, 80),
+            }
+            candidate.pop("note")
+            trial = [candidate if item is entry else item for item in payload]
+            encoded = json.dumps(trial, ensure_ascii=False, separators=(",", ":"))
+            if len(encoded) <= payload_budget:
+                entry.clear()
+                entry.update(candidate)
+                raw_payload = encoded
     if payload:
         sections.append("Tool result data:\n```json\n" + raw_payload + "\n```")
     return "\n\n".join(section for section in sections if section)
@@ -4348,7 +4772,11 @@ def _tool_outcome_summary_lines(tools_used: Any, *, max_lines: int = 4) -> list[
             continue
         name = _normalize_tool_name(tool.get("name")) or "tool"
         status_key = _tool_resolution_status(tool.get("status"))
-        excerpt = _tool_result_summary_excerpt(tool.get("result"))
+        excerpt = (
+            _recall_value_outcome_excerpt(tool.get("result"))
+            if name == "recall" and status_key == "invoked"
+            else None
+        ) or _tool_result_summary_excerpt(tool.get("result"))
         if status_key == "invoked":
             line = f"{name}: {excerpt}" if excerpt else f"{name}: invoked"
         elif status_key in {"error", "timeout", "denied", "cancelled"}:
@@ -4397,6 +4825,7 @@ class _TurnToolFilterSnapshot:
     module_catalog: tuple[Dict[str, Any], ...]
     rejected_tool_names: frozenset[str]
     catalog_available: bool
+    soul_authoring: bool = False
 
 
 def _turn_tool_filter_snapshot_with_modules(
@@ -4413,12 +4842,14 @@ def _turn_tool_filter_snapshot_with_modules(
         module_catalog=snapshot.module_catalog,
         rejected_tool_names=snapshot.rejected_tool_names,
         catalog_available=snapshot.catalog_available,
+        soul_authoring=snapshot.soul_authoring,
     )
 
 
 def _capture_turn_tool_filter_snapshot(
     *,
     verified_enabled_modules: Iterable[str] | None = None,
+    owner_chat: bool = False,
 ) -> _TurnToolFilterSnapshot:
     try:
         loaded_settings = user_settings.load_settings()
@@ -4453,6 +4884,7 @@ def _capture_turn_tool_filter_snapshot(
         module_catalog=tuple(copy.deepcopy(module_catalog)),
         rejected_tool_names=frozenset(rejected_module_tools),
         catalog_available=True,
+        soul_authoring=owner_chat and soul_store.access_state()["enabled"],
     )
 
 
@@ -4471,6 +4903,8 @@ def _filter_turn_tool_definitions(
     def _available_for_turn(tool: Any) -> bool:
         if not isinstance(tool, dict):
             return True
+        if tool.get("name") == soul_tool.TOOL and not snapshot.soul_authoring:
+            return False
         return tool_allowed_in_workflow(
             tool.get("name"), WORKFLOW_TEXT, snapshot.settings_payload
         ) and tool_enabled_by_modules(
@@ -4516,6 +4950,13 @@ _PROMPT_TOOL_PRIORITY = {
 _UNADVERTISED_MODEL_TOOL_ALIASES = dict(MODEL_HIDDEN_COMPATIBILITY_NAMES)
 
 
+def _permitted_proposal_names(scope):
+    names = list(scope.get("tool_names") or [])
+    if scope.get("explicit_private_history") is True:
+        names.append(private_memory_investigation.TOOL)
+    return names
+
+
 def _prompt_tool_sort_key(tool: Any) -> tuple[int, str]:
     name = _tool_definition_name(tool)
     if not name:
@@ -4524,6 +4965,8 @@ def _prompt_tool_sort_key(tool: Any) -> tuple[int, str]:
 
 
 def _merge_prompt_tool_definitions(*groups: Any) -> list[Any]:
+    from app.tool_specs import MODEL_RECALL_SPEC
+
     merged: list[Any] = []
     seen: set[str] = set()
     for group in groups:
@@ -4534,7 +4977,9 @@ def _merge_prompt_tool_definitions(*groups: Any) -> list[Any]:
             if not name or name in seen or name in _UNADVERTISED_MODEL_TOOL_ALIASES:
                 continue
             seen.add(name)
-            merged.append(tool)
+            merged.append(
+                copy.deepcopy(MODEL_RECALL_SPEC) if name == "recall" else tool
+            )
     return merged
 
 
@@ -5021,9 +5466,14 @@ def _add_turn_system_message(
 
 
 def _existing_tool_signatures_for_message(
-    app, session_id: str | None, message_id: str | None
+    app,
+    session_id: str | None,
+    message_id: str | None,
+    *,
+    stale_file_read_ids: Iterable[str] = (),
 ) -> set[str]:
     signatures: set[str] = set()
+    stale_reads = set(stale_file_read_ids)
     normalized_session = str(session_id or "").strip()
     normalized_message = str(message_id or "").strip()
     if not normalized_session or not normalized_message:
@@ -5044,6 +5494,12 @@ def _existing_tool_signatures_for_message(
             if status in {"denied", "error", "cancelled", "timeout"}:
                 continue
             rec_name = _normalize_tool_name(rec.get("name"))
+            if (
+                str(rec.get("id") or rec.get("request_id") or "") in stale_reads
+                and rec_name in {"list_dir", "read_file"}
+                and _tool_resolution_status(status) == "invoked"
+            ):
+                continue
             rec_args = rec.get("args") if isinstance(rec.get("args"), dict) else {}
             signature = _tool_signature(rec_name, rec_args)
             if signature:
@@ -5072,6 +5528,12 @@ def _existing_tool_signatures_for_message(
             if status in {"denied", "error", "cancelled", "timeout"}:
                 continue
             tool_name = _normalize_tool_name(tool.get("name"))
+            if (
+                str(tool.get("id") or tool.get("request_id") or "") in stale_reads
+                and tool_name in {"list_dir", "read_file"}
+                and _tool_resolution_status(status) == "invoked"
+            ):
+                continue
             tool_args = tool.get("args") if isinstance(tool.get("args"), dict) else {}
             signature = _tool_signature(tool_name, tool_args)
             if signature:
@@ -5280,8 +5742,11 @@ async def _register_tool_proposals(
     allowed_tool_names: Optional[Iterable[str]] = None,
     proposal_origin: Optional[str] = None,
     ignore_existing_signatures: bool = False,
+    stale_file_read_ids: Iterable[str] = (),
     persist_events: bool = True,
     defer_auto_decisions: bool = False,
+    reviewed_matches: Iterable[dict] = (),
+    recall_question: str | None = None,
 ) -> list[dict[str, Any]]:
     if not isinstance(tools, list) or not tools:
         return []
@@ -5306,7 +5771,12 @@ async def _register_tool_proposals(
     known_signatures = (
         set()
         if ignore_existing_signatures
-        else _existing_tool_signatures_for_message(request.app, session_id, message_id)
+        else _existing_tool_signatures_for_message(
+            request.app,
+            session_id,
+            message_id,
+            stale_file_read_ids=stale_file_read_ids,
+        )
     )
     (
         known_memory_write_keys,
@@ -5354,8 +5824,65 @@ async def _register_tool_proposals(
                 tool_name,
             )
             continue
-        tool_args = _normalize_tool_args_for_proposal(tool_name, tool.get("args"))
-        signature = _tool_signature(tool_name, tool_args)
+        raw_args = tool.get("args")
+        if (
+            tool_name == "recall"
+            and recall_question
+            and (raw_args is None or isinstance(raw_args, dict))
+            and set(raw_args or {}) <= {"key", "query", "mode"}
+            and (raw_args or {}).get("mode", "hybrid") == "hybrid"
+            and all(
+                (raw_args or {}).get(field) in (None, "") for field in ("key", "query")
+            )
+        ):
+            raw_args = {"query": recall_question}
+        history_question = private_memory_investigation.historical_question(
+            tool_name, raw_args
+        )
+        history_key = None
+        destination = _request_data_destination(request.app, mode, model)
+        if (
+            not history_question
+            and recall_question
+            and private_memory_investigation.historical_question(
+                tool_name, raw_args, reviewed_status=True
+            )
+            == recall_question
+            and private_memory_investigation.allowed(request, destination)
+        ):
+            # The supplied question must match the turn that selected the sources.
+            # A historical event in an ordinary note needs no private history.
+            keys = {
+                hit["source_ref"]["key"]
+                for hit in reviewed_matches
+                if (hit.get("metadata") or {}).get("reviewed_current")
+                and (hit.get("source_ref") or {}).get("key")
+            }
+            if len(keys) == 1:
+                anchor = keys.pop()
+                path = getattr(request.app.state.memory_manager, "_store_path", None)
+                if await asyncio.to_thread(has_reviewed_predecessor, path, anchor):
+                    history_question = recall_question
+                    history_key = anchor
+        if history_question:
+            if (
+                set(raw_args) != {"query"}
+                or len(history_question) > 4000
+                or not _filter_turn_tool_definitions(
+                    [{"name": private_memory_investigation.TOOL}],
+                    allow_computer_capture=False,
+                )
+            ):
+                continue
+            tool_name = private_memory_investigation.TOOL
+            tool_args = {"key": history_key} if history_key else {}
+        else:
+            tool_args = _normalize_tool_args_for_proposal(tool_name, raw_args)
+        if tool_name == "recall":
+            tool_args["include_source_ref"] = True
+        signature = _tool_signature(
+            tool_name, {"query": history_question} if history_question else tool_args
+        )
         if signature and signature in known_signatures:
             logger.info(
                 "Suppressed duplicate tool proposal %s for session=%s message=%s",
@@ -5386,8 +5913,28 @@ async def _register_tool_proposals(
             continue
 
         proposal_id = str(uuid4())
+        if tool_name == soul_tool.TOOL:
+            if not (
+                is_private_memory_request(request)
+                and session_id
+                and message_id
+                and allowed_names
+            ):
+                continue
+            state = soul_store.access_state()
+            if not state["enabled"]:
+                continue
+            # Bind approval to this observation and revision in the server-owned receipt.
+            destination["soul_approval"] = {
+                "revision": state["revision"],
+                "digest": hashlib.sha256(signature.encode()).hexdigest(),
+            }
+        manual_review_required = tool_name in RECALL_TOOLS and (
+            force_tool_review or recall_requires_review(tool_name, settings_payload)
+        )
         server_auto_decide = bool(
             not force_tool_review
+            and not manual_review_required
             and approval_allows_auto_for_tool(
                 approval_level,
                 tool_name,
@@ -5395,6 +5942,23 @@ async def _register_tool_proposals(
             )
             and tool_name not in CLIENT_RESOLUTION_TOOLS
         )
+        if tool_name == private_memory_investigation.TOOL:
+            if not tool_allowed_in_workflow("recall", WORKFLOW_TEXT, settings_payload):
+                continue
+            if not private_memory_investigation.issue(
+                request,
+                proposal_id,
+                session_id,
+                message_id,
+                tool_args,
+                destination,
+                model,
+                question=history_question,
+            ):
+                continue
+            # The query can itself quote private wording. Shared receipts contain only the tool name.
+            tool_args = {}
+            tool = {}
         record = {
             "id": proposal_id,
             "name": tool_name,
@@ -5410,15 +5974,21 @@ async def _register_tool_proposals(
                 not server_auto_decide and _tool_resolution_notifications_enabled()
             ),
         }
+        if (
+            tool_name == "recall" or _is_memory_graph_lookup(tool_name, tool_args)
+        ) and is_private_memory_request(request):
+            record["owner_recall_origin"] = True
         if proposal_origin:
             record["origin"] = proposal_origin
+        if manual_review_required:
+            record["manual_review_required"] = True
         registry[proposal_id] = record
         _record_tool_data_policy(
             request.app,
             proposal_id,
             session_id,
             message_id,
-            _request_data_destination(request.app, mode, model),
+            destination,
         )
         if signature:
             known_signatures.add(signature)
@@ -5432,10 +6002,20 @@ async def _register_tool_proposals(
         tool_payload["name"] = tool_name
         tool_payload["args"] = tool_args
         tool_payload["status"] = "proposed"
+        if tool_name in RECALL_TOOLS:
+            tool_payload.pop("approval", None)
+            tool_payload.pop("server_auto_decide", None)
+        tool_payload.pop("manual_review_required", None)
+        if manual_review_required:
+            tool_payload["manual_review_required"] = True
         if proposal_origin:
             tool_payload["origin"] = proposal_origin
-        if not force_tool_review and approval_allows_auto_for_tool(
-            approval_level, tool_name, settings_payload
+        if (
+            not force_tool_review
+            and not manual_review_required
+            and approval_allows_auto_for_tool(
+                approval_level, tool_name, settings_payload
+            )
         ):
             tool_payload["approval"] = "auto"
         emitted.append(tool_payload)
@@ -5472,6 +6052,11 @@ async def _register_tool_proposals(
                     "model": model,
                     "mode": mode,
                     "server_auto_decide": server_auto_decide,
+                    **(
+                        {"manual_review_required": True}
+                        if manual_review_required
+                        else {}
+                    ),
                     "origin": proposal_origin,
                 },
                 default_agent=default_agent,
@@ -5551,6 +6136,13 @@ async def _resolve_deferred_auto_proposals(
         request_id = str(proposal.get("id") or "").strip()
         record = registry.get(request_id) if isinstance(registry, dict) else None
         if not isinstance(record, dict) or not record.get("server_auto_decide"):
+            continue
+        if record.get("name") in RECALL_TOOLS and recall_requires_review(
+            record["name"], user_settings.load_settings()
+        ):
+            record.update(server_auto_decide=False, manual_review_required=True)
+            proposal["manual_review_required"] = True
+            proposal.pop("approval", None)
             continue
         if _tool_resolution_status(record.get("status")) not in {
             "pending",
@@ -5760,20 +6352,6 @@ def _optional_device_claims(
         except Exception:
             raise HTTPException(status_code=401, detail="Invalid token")
     return _require_scope(request, scope)
-
-
-def _is_local_control_request(request: Request) -> bool:
-    return is_trusted_frontend_proxy(request) or classify_host(
-        client_host(request)
-    ) == ("loopback")
-
-
-def _require_local_control(request: Request) -> None:
-    if not _is_local_control_request(request):
-        raise HTTPException(
-            status_code=403,
-            detail="This device control is available only through Float's local frontend.",
-        )
 
 
 def _local_control_or_device_claims(
@@ -6096,6 +6674,18 @@ def _build_provider_tool_executor(
         call_id = str(call_payload.get("call_id") or "").strip() or None
         if not tool_name:
             return _denied(tool_name, raw_args, "Tool call did not include a name")
+        if private_memory_investigation.private_call(tool_name, raw_args):
+            return _denied(
+                private_memory_investigation.TOOL,
+                {},
+                "Memory history requires an approved owner-local chat proposal.",
+            )
+        if tool_name in RECALL_TOOLS and recall_requires_review(
+            tool_name, user_settings.load_settings()
+        ):
+            return _denied(
+                tool_name, raw_args, "Recall requires a tool proposal and approval."
+            )
         if workflow == WORKFLOW_LIVE:
             allowed = tool_auto_invokable_in_workflow(
                 tool_name, WORKFLOW_LIVE, settings_payload
@@ -6124,6 +6714,8 @@ def _build_provider_tool_executor(
             )
         try:
             _, args = normalize_and_sanitize_tool_args(tool_name, raw_args)
+            if tool_name == "recall":
+                args["include_source_ref"] = True
             signature = generate_signature(user, tool_name, args)
             action_context = _build_action_context(
                 session_id=session_id,
@@ -6859,6 +7451,8 @@ async def celery_retry_by_id(task_id: str, payload: CeleryRetryByIdPayload) -> d
     kwargs = src.get("kwargs") or src.get("request", {}).get("kwargs") or {}
     if not name:
         raise HTTPException(status_code=404, detail="Task name unavailable for retry")
+    if name in RETIRED_CHAIN_TASK_NAMES:
+        raise HTTPException(status_code=410, detail=TASK_CHAIN_RETIRED)
     try:
         # send a new task instance
         new_id = await asyncio.to_thread(
@@ -6886,10 +7480,8 @@ class CeleryRetryPayload(BaseModel):
 async def celery_retry(payload: CeleryRetryPayload) -> dict:
     """Retry/queue a task by name with optional args/kwargs."""
     _require_confirm_for_action(payload.confirm)
-    try:
-        from app.tasks import celery_app  # lazy import
-    except Exception:
-        raise HTTPException(status_code=503, detail="Celery not configured")
+    if payload.name in RETIRED_CHAIN_TASK_NAMES:
+        raise HTTPException(status_code=410, detail=TASK_CHAIN_RETIRED)
     try:
         res = await asyncio.to_thread(
             celery_app.send_task,
@@ -7406,13 +7998,6 @@ def _normalize_local_provider_mode(value: Any) -> str:
     return "local-managed"
 
 
-def _normalize_stream_backend(value: Any) -> str:
-    raw = str(value or "").strip().lower()
-    if raw in {"api", "livekit", "local"}:
-        return raw
-    return "api"
-
-
 def _normalize_live_agent_mode(value: Any) -> str:
     raw = str(value or "").strip().lower()
     if raw in {"api", "local", "server"}:
@@ -7705,20 +8290,6 @@ async def generate(request: Request, payload: GenerateRequest = Body(...)):
         raise HTTPException(status_code=500, detail=detail)
     finally:
         llm_service.mode = previous_mode
-
-
-def _resolve_provider_for_request(
-    request: Request,
-    *,
-    requested_model: Optional[str] = None,
-    explicit_provider: Optional[str] = None,
-) -> Optional[str]:
-    cfg = request.app.state.config if isinstance(request.app.state.config, dict) else {}
-    return _effective_provider_for_runtime(
-        cfg,
-        requested_model=requested_model,
-        explicit_provider=explicit_provider,
-    )
 
 
 @router.get("/llm/local-status")
@@ -8460,26 +9031,47 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
         )
         _require_external_safe_recall_history(
             request.app,
-            regeneration_history
-            if regeneration_history is not None
-            else saved_conversation,
+            (
+                regeneration_history
+                if regeneration_history is not None
+                else saved_conversation
+            ),
             session_name,
             request_destination,
         )
         _require_local_graph_history(
-            regeneration_history
-            if regeneration_history is not None
-            else saved_conversation,
+            (
+                regeneration_history
+                if regeneration_history is not None
+                else saved_conversation
+            ),
             request_destination,
             session_id=session_name,
         )
         session_id = conversation_store.get_or_create_conversation_id(session_name)
-        # Create or get context (use provided context if present)
-        if chat_request.context:
-            llm_service.set_context(
-                _context_schema_to_service_context(chat_request.context), session_name
+        owner_request = is_private_memory_request(request)
+        turn_tool_filter_snapshot = _capture_turn_tool_filter_snapshot(
+            owner_chat=owner_request
+        )
+        review_decision = chat_request.recall_review
+        review_enabled = bool(
+            turn_tool_filter_snapshot.settings_payload.get(
+                "recall_requires_approval", False
             )
-        context = llm_service.get_context(session_name)
+        )
+        check_approval = review_enabled and (
+            review_decision is None or review_decision.decision == "include"
+        )
+        # Keep caller-supplied context and rehydration private to this attempt
+        # until the turn can proceed. A preview must not replace live context.
+        if chat_request.context:
+            context = _context_schema_to_service_context(chat_request.context)
+            if not check_approval:
+                llm_service.set_context(context, session_name)
+        else:
+            context = llm_service.get_context(session_name)
+            if check_approval:
+                context = copy.deepcopy(context)
         # A regeneration must not feed the superseded answer (or its user prompt)
         # back into the model. Rebuild from the saved prefix even when a live
         # in-memory context already exists for this session.
@@ -8609,7 +9201,7 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
             "timestamp": now_ts,
             "iso_timestamp": iso_timestamp,
         }
-        turn_tool_filter_snapshot = _capture_turn_tool_filter_snapshot()
+        tools_disabled_for_turn = _turn_explicitly_disallows_tools(chat_request.message)
         workflow_config = _workflow_request_config(
             chat_request.workflow,
             chat_request.modules,
@@ -8654,9 +9246,11 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
             config_payload=request.app.state.config,
         )
         retrieval_policy = DataPolicy(
-            external=request_destination["external"],
+            external=request_destination["external"]
+            or (check_approval and not owner_request),
             allow_remote_query=request_destination["allow_remote_query"]
-            and not privacy_route,
+            and not privacy_route
+            and not check_approval,
         )
 
         def _coerce_int(value: Any, default: int, *, min_value: int = 0) -> int:
@@ -8707,7 +9301,9 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
         if rag_min_similarity > 0:
             rag_query_top_k = max(rag_top_k * 5, rag_top_k)
             rag_query_clip_top_k = max(rag_clip_top_k * 5, rag_clip_top_k)
-        rag_globally_enabled = chat_request.use_rag is not False
+        rag_globally_enabled = chat_request.use_rag is not False and (
+            review_decision is None or review_decision.decision != "omit"
+        )
         text_rag_enabled = (
             rag_globally_enabled and chat_request.use_text_rag is not False
         )
@@ -8858,10 +9454,9 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
         rag_progress_started_perf: float | None = None
         rag_progress_preview = _rag_query_preview(chat_request.message)
         rag_progress_failed = False
+        text_search_unavailable = False
         if rag_globally_enabled and (text_rag_enabled or vision_rag_enabled):
             try:
-                service = _get_rag_service()
-                clip_service = None
                 retrieval_request_event = hooks.RetrievalRequest(
                     session_id=session_id,
                     query=chat_request.message or "",
@@ -8902,25 +9497,48 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                     },
                 )
 
-                external_llm = request_destination["external"]
+                external_llm = retrieval_policy.external
+                service = None
+                clip_service = None
                 memory_manager = getattr(request.app.state, "memory_manager", None)
 
-                def _memory_key_from_meta(meta: Dict[str, Any]) -> Optional[str]:
-                    if not isinstance(meta, dict):
-                        return None
-                    memory_key = str(meta.get("memory_key") or "").strip()
-                    if memory_key:
-                        return memory_key
-                    for field in ("source", "root_source"):
-                        source = str(meta.get(field) or "").strip()
-                        if source.startswith("memory:"):
-                            return source.split("memory:", 1)[1] or None
-                    return None
+                async def current_memory_matches(matches):
+                    keys = [
+                        (
+                            memory_key_from_meta(match.get("metadata") or {})
+                            if isinstance(match, dict)
+                            else None
+                        )
+                        for match in matches
+                    ]
+                    if not any(keys):
+                        return matches
+                    states = await asyncio.to_thread(
+                        current_source_states,
+                        getattr(memory_manager, "_store_path", None),
+                        keys,
+                    )
+                    visible = []
+                    for key, match in zip(keys, matches):
+                        state = states.get(key)
+                        if state is None:
+                            visible.append(match)
+                        elif state == "current":
+                            if not external_llm and is_private_memory_request(request):
+                                match = {
+                                    **match,
+                                    "metadata": {
+                                        **match["metadata"],
+                                        "reviewed_current": True,
+                                    },
+                                }
+                            visible.append(match)
+                    return visible
 
                 def _canonical_memory_item(
                     meta: Dict[str, Any]
                 ) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
-                    memory_key = _memory_key_from_meta(meta)
+                    memory_key = memory_key_from_meta(meta)
                     if not memory_key or memory_manager is None:
                         return memory_key, None
                     try:
@@ -8947,8 +9565,38 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                         else {}
                     )
                     memory_key, canonical_item = _canonical_memory_item(meta)
+                    if match.get("retrieved_via") == "lexical_index":
+                        if memory_key:
+                            if not canonical_item or not (
+                                canonical_item.get("vectorize")
+                                or canonical_item.get("vectorized_at")
+                            ):
+                                return None
+                        else:
+                            check = getattr(service, "text_candidate_was_indexed", None)
+                            indexed = (
+                                check(meta)
+                                if callable(check)
+                                else meta.get("recall_indexed") is True
+                            )
+                            if not indexed:
+                                return None
                     if memory_key:
                         if canonical_item is None:
+                            return None
+                        if meta.get("retrieved_via") == "graph":
+                            if not graph_hit_is_current(
+                                match, canonical_item, require_indexed=True
+                            ):
+                                return None
+                            cloned.pop("_memory_source_revision", None)
+                        if (
+                            match.get("retrieved_via") != "canonical"
+                            and canonical_item.get("vectorize") is False
+                            and not canonical_item.get("vectorized_at")
+                        ):
+                            # A stale vector copy cannot opt a memory back into
+                            # the index. Local-only canonical search is separate.
                             return None
                         multiplier = 1.0
                         if hasattr(memory_manager, "lifecycle_multiplier"):
@@ -8960,6 +9608,51 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                                 multiplier = 1.0
                         if multiplier <= 0:
                             return None
+                        # The vector index is a projection. An older hit may
+                        # point to a value the user has since corrected.
+                        # A graph hit already contains the verified source excerpt.
+                        # Legacy memory.save records can also embed graph payloads in value.
+                        if (
+                            "value" in canonical_item
+                            and meta.get("retrieved_via") != "graph"
+                        ):
+                            current_value = _memory_value_to_text(
+                                memory_retrieval_value(canonical_item["value"])
+                            )
+                            if not current_value:
+                                return None
+                            indexed_text = str(cloned.get("text") or "").strip()
+                            # Memory projections prepend an optional key/hint.
+                            # Keep only evidence grounded in the current value.
+                            hint = canonical_item.get("hint")
+                            projection = "\n".join(
+                                part
+                                for part in (
+                                    f"key: {memory_key}",
+                                    f"hint: {hint}" if hint else "",
+                                    current_value,
+                                )
+                                if part
+                            )
+                            indexed_words = " ".join(indexed_text.split())
+                            if not indexed_words or indexed_words not in " ".join(
+                                projection.split()
+                            ):
+                                score = recall_word_score(
+                                    recall_terms(chat_request.message or ""),
+                                    current_value,
+                                    memory_key,
+                                    hint,
+                                )
+                                if score <= 0:
+                                    return None
+                                cloned["score"] = score
+                                meta["retrieved_via"] = "lexical"
+                            if (
+                                not meta.get("chunked")
+                                or indexed_text not in current_value
+                            ):
+                                cloned["text"] = current_value
                         meta["memory_key"] = memory_key
                         meta.setdefault(
                             "title",
@@ -9040,6 +9733,15 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                     if meta.get("rag_excluded") or meta.get("excluded"):
                         return True
                     memory_key, canonical_item = _canonical_memory_item(meta)
+                    if (
+                        check_approval
+                        and external_llm
+                        and (
+                            private_preview_source(meta)
+                            or private_preview_source(canonical_item)
+                        )
+                    ):
+                        return True
                     if canonical_item is not None:
                         if canonical_item.get("rag_excluded"):
                             return True
@@ -9100,7 +9802,7 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                     if not isinstance(meta, dict):
                         return []
                     tokens: list[str] = []
-                    memory_key = _memory_key_from_meta(meta)
+                    memory_key = memory_key_from_meta(meta)
                     if memory_key:
                         tokens.append(memory_key)
                     for field in (
@@ -9181,6 +9883,15 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                     return counts
 
                 normalized_query_text = str(chat_request.message or "").strip().lower()
+                asks_for_general_answer = bool(
+                    re.search(
+                        r"\b(generally|in general|as a general rule)\b",
+                        normalized_query_text,
+                    )
+                    and not re.search(
+                        r"\b(i|my|mine|me|we|our)\b", normalized_query_text
+                    )
+                )
                 compact_query_text = re.sub(r"[^a-z0-9]+", "", normalized_query_text)
                 query_terms = {
                     token
@@ -9235,15 +9946,41 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
 
                 text_matches = []
                 if text_rag_enabled:
-                    text_matches = (
-                        _query_rag_for_destination(
-                            service,
+                    graph_matches = []
+                    if rag_top_k and private_memory_investigation.allowed(
+                        request, request_destination
+                    ):
+                        graph_matches = await asyncio.to_thread(
+                            graph_memory_matches,
+                            getattr(memory_manager, "_store_path", None),
                             chat_request.message,
-                            top_k=rag_query_top_k,
-                            policy=retrieval_policy,
+                            workspace_profiles=workspace_recall_profiles,
+                            require_indexed=True,
+                            limit=rag_query_top_k,
                         )
-                        or []
-                    )
+                    try:
+                        service = _get_rag_service()
+                        with data_policy_scope(retrieval_policy):
+                            text_matches, unavailable = await asyncio.to_thread(
+                                collect_text_candidates,
+                                service,
+                                chat_request.message,
+                                rag_query_top_k,
+                                automatic=True,
+                                local_preview=check_approval,
+                            )
+                        text_search_unavailable = bool(unavailable)
+                    except Exception as exc:
+                        if not graph_matches or (
+                            isinstance(exc, HTTPException) and exc.status_code != 503
+                        ):
+                            raise
+                        text_search_unavailable = True
+                    text_matches.extend(graph_matches)
+                else:
+                    service = _get_rag_service()
+
+                text_matches = await current_memory_matches(text_matches)
 
                 clip_matches: list[Dict[str, Any]] = []
                 clip_query_allowed = _looks_visual_query(
@@ -9263,7 +10000,9 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                     .lower()
                     .startswith("clip:")
                 )
-                if clip_ready:
+                if clip_ready and (
+                    not check_approval or local_preview_index(clip_service)
+                ):
                     raw_clip = (
                         _query_rag_for_destination(
                             clip_service,
@@ -9273,7 +10012,7 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                         )
                         or []
                     )
-                    for match in raw_clip:
+                    for match in await current_memory_matches(raw_clip):
                         if not isinstance(match, dict):
                             continue
                         match = _apply_memory_lifecycle(match)
@@ -9395,6 +10134,7 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                     if dedupe_key:
                         seen_match_keys.add(dedupe_key)
                     combined.append(match)
+                eligible_text, eligible_graph = [], []
                 for match in text_matches:
                     if not isinstance(match, dict):
                         continue
@@ -9410,6 +10150,19 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                     match["metadata"] = meta
                     if _blocked(meta):
                         continue
+                    if (
+                        asks_for_general_answer
+                        and memory_key_from_meta(meta)
+                        and not _query_explicitly_references_match(meta)
+                    ):
+                        continue
+                    if meta.get("retrieved_via") == "graph":
+                        eligible_graph.append(match)
+                    else:
+                        eligible_text.append(match)
+                for match in group_source_candidates(
+                    chat_request.message, eligible_text, eligible_graph
+                ):
                     match_id = str(match.get("id") or "")
                     if match_id and match_id in seen_ids:
                         continue
@@ -9421,8 +10174,6 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                     if dedupe_key:
                         seen_match_keys.add(dedupe_key)
                     combined.append(match)
-                    if len(combined) >= rag_query_top_k:
-                        break
                 explicit_reference_present = any(
                     _query_explicitly_references_match(
                         match.get("metadata")
@@ -9483,11 +10234,58 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                         if _score_ok(item):
                             filtered.append(item)
                     combined = filtered
+                # A CLIP trace can supply the memory key after its initial lookup.
+                if clip_matches:
+                    combined = await current_memory_matches(combined)
+                combined = rank_text_among_images(chat_request.message, combined)
                 rag_matches = combined[:rag_top_k]
+                if (
+                    rag_top_k > 1
+                    and not external_llm
+                    and is_private_memory_request(request)
+                ):
+                    ranked_keys = [
+                        memory_key_from_meta(match.get("metadata") or {})
+                        for match in combined
+                    ]
+                    duplicates = MemoryConsolidation.reviewed_duplicate_neighbors(
+                        getattr(memory_manager, "_store_path", None), ranked_keys
+                    )
+                    if duplicates:
+                        suppressed = set()
+                        rag_matches = []
+                        for match, key in zip(combined, ranked_keys):
+                            if key in suppressed:
+                                continue
+                            rag_matches.append(match)
+                            suppressed.update(duplicates.get(key, ()))
+                            if len(rag_matches) >= rag_top_k:
+                                break
+                    if (
+                        text_rag_enabled
+                        and rag_matches
+                        and private_memory_investigation.allowed(
+                            request, request_destination
+                        )
+                    ):
+                        anchors = [
+                            memory_key_from_meta(hit.get("metadata"))
+                            for hit in rag_matches
+                        ]
+                        support = await asyncio.to_thread(
+                            reviewed_relationship,
+                            getattr(memory_manager, "_store_path", None),
+                            anchors,
+                            workspace_profiles=workspace_recall_profiles,
+                            require_indexed=True,
+                        )
+                        rag_matches = add_supporting_source(
+                            rag_matches, support, rag_top_k, chat_request.message
+                        )
             except HTTPException:
                 rag_matches = []
+                rag_progress_failed = True
                 if rag_progress_operation_id:
-                    rag_progress_failed = True
                     _emit_rag_query_notification(
                         request.app,
                         operation_id=rag_progress_operation_id,
@@ -9504,8 +10302,8 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
             except Exception as exc:
                 logger.warning("RAG query failed: %s", exc)
                 rag_matches = []
+                rag_progress_failed = True
                 if rag_progress_operation_id:
-                    rag_progress_failed = True
                     _emit_rag_query_notification(
                         request.app,
                         operation_id=rag_progress_operation_id,
@@ -9540,18 +10338,25 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                 phase_index=3,
                 phase_count=3,
                 detail=(
-                    "Retrieved context is ready for the model."
-                    if rag_matches
-                    else "No retrieved context was added for this turn."
+                    "Retrieved context was selected for review."
+                    if check_approval and rag_matches
+                    else (
+                        "Retrieved context is ready for the model."
+                        if rag_matches
+                        else "No retrieved context was added for this turn."
+                    )
                 ),
                 started_at=rag_progress_started_at,
                 started_perf=rag_progress_started_perf,
                 counts={
                     "returned_matches": len(rag_matches),
-                    "injected_matches": len(rag_matches),
+                    **(
+                        {} if check_approval else {"injected_matches": len(rag_matches)}
+                    ),
                 },
             )
         if rag_matches:
+            review_sources = []
             rag_lines: List[str] = []
             prompt_header = "Retrieved knowledge:\n"
             for idx, match in enumerate(rag_matches, start=1):
@@ -9578,7 +10383,11 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                     float(score_raw) if isinstance(score_raw, (int, float)) else None
                 )
                 embedding_model = meta.get("embedding_model")
-                if not embedding_model:
+                if not embedding_model and meta.get("retrieved_via") not in {
+                    "graph",
+                    "lexical",
+                    "supporting_source",
+                }:
                     retrieved_via = str(meta.get("retrieved_via") or "").lower()
                     if retrieved_via == "clip" and clip_service is not None:
                         embedding_model = getattr(clip_service, "embedding_model", None)
@@ -9586,6 +10395,10 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                         embedding_model = getattr(service, "embedding_model", None)
                 if embedding_model:
                     meta["embedding_model"] = embedding_model
+                memory_key = memory_key_from_meta(meta)
+                source_ref = {"key": memory_key} if memory_key else None
+                if not source_ref and meta.get("knowledge_id"):
+                    source_ref = {"knowledge_id": meta["knowledge_id"]}
                 rag_metadata.append(
                     {
                         "id": match.get("id"),
@@ -9593,19 +10406,69 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                         "source": source,
                         "score": score,
                         "metadata": meta,
+                        **({"source_ref": source_ref} if source_ref else {}),
                     }
                 )
+                if check_approval:
+                    review_sources.append(
+                        {
+                            "label": str(
+                                meta.get("title") or meta.get("filename") or source
+                            ),
+                            "snippet": snippet,
+                        }
+                    )
                 image_reference = _recalled_image_prompt_reference(meta)
+                reference = ""
+                if (
+                    source_ref
+                    and not external_llm
+                    and is_private_memory_request(request)
+                ):
+                    reference = "source_ref=" + json.dumps(
+                        source_ref, ensure_ascii=True, separators=(",", ":")
+                    )
                 rag_lines.append(
-                    f"{idx}. {image_reference} {snippet}"
-                    if image_reference
-                    else f"{idx}. {snippet}"
+                    f"{idx}. "
+                    + " ".join(
+                        part for part in (reference, image_reference, snippet) if part
+                    )
                 )
+            if any(row["metadata"].get("reviewed_current") for row in rag_metadata):
+                guidance = "These sources describe the currently accepted account. An earlier status requires separate evidence."
+                if (
+                    not tools_disabled_for_turn
+                    and private_memory_investigation.allowed(
+                        request, request_destination
+                    )
+                    and _filter_turn_tool_definitions(
+                        [{"name": private_memory_investigation.TOOL}],
+                        allow_computer_capture=False,
+                        tool_filter_snapshot=turn_tool_filter_snapshot,
+                    )
+                ):
+                    guidance += " For earlier status or wording, call recall with the user's full question in query."
+                rag_lines.insert(0, guidance)
+            selected_text = _truncate_block("\n".join(rag_lines), rag_prompt_max_chars)
             rag_prompt_text = (
                 prompt_header
-                + _truncate_block("\n".join(rag_lines), rag_prompt_max_chars)
+                + selected_text
                 + "\nUse this information when it helps answer the user."
             )
+            if check_approval and selected_text:
+                check_recall_review(
+                    data_dir=cfg["data_dir"],
+                    chat_request=chat_request,
+                    session_uuid=session_id,
+                    destination=request_destination,
+                    owner_request=owner_request,
+                    configured_model=cfg.get(f"{mode_used}_model")
+                    or (cfg.get("transformer_model") if mode_used == "local" else None),
+                    matches=rag_metadata,
+                    raw_matches=rag_matches,
+                    prompt=rag_prompt_text,
+                    sources=review_sources,
+                )
             metadata["rag"] = {
                 "matches": rag_metadata,
                 "top_k": rag_top_k,
@@ -9621,6 +10484,8 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
             }
             sources = [m.get("source") or m.get("id") for m in rag_metadata]
             logger.info("RAG retrieved %d matches: %s", len(rag_metadata), sources)
+        if check_approval and regeneration_history is None:
+            llm_service.set_context(context, session_name)
         metadata.setdefault("session_name", session_name)
         metadata.setdefault("session_id", session_id)
         user_context_added = False
@@ -9691,7 +10556,6 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
         if regeneration_history is None:
             _append_conversation_entry(session_name, assistant_placeholder)
 
-        tools_disabled_for_turn = _turn_explicitly_disallows_tools(chat_request.message)
         if tools_disabled_for_turn:
             metadata["tools_disabled_for_turn"] = True
         if privacy_route:
@@ -9923,6 +10787,12 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
         if not tools_disabled_for_turn:
             _add_turn_system_message(
                 generation_ctx,
+                "tool_budget",
+                _tool_round_budget_note(_tool_continuation_round_limit(request)),
+                metadata={"tool_budget": True},
+            )
+            _add_turn_system_message(
+                generation_ctx,
                 "turn_scope",
                 _turn_tool_scope_note(allow_computer_capture=computer_tools_allowed),
                 metadata={"turn_scope": True},
@@ -10097,6 +10967,17 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
             modules=active_workflow_modules,
             tool_definitions=prompt_tool_definitions,
         )
+        if (
+            chat_request.context
+            and private_memory_investigation.allowed(request, request_destination)
+            and any(
+                _tool_definition_name(tool) == private_memory_investigation.TOOL
+                for tool in generation_ctx.tools
+            )
+        ):
+            # Preserve an explicitly requested, filtered legacy tool for this
+            # owner's turn without adding a second search tool to the catalog.
+            capability_scope["explicit_private_history"] = True
         generation_ctx.metadata["capability_scope"] = capability_scope
         if regeneration_history is None:
             _update_conversation_entry(
@@ -10319,9 +11200,8 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                     workflow_name=workflow_config["name"],
                 )
                 generate_kwargs["capture_raw_api"] = True
-            generate_kwargs["_data_policy"] = DataPolicy(
-                external=request_destination["external"],
-                allow_remote_query=request_destination["allow_remote_query"],
+            generate_kwargs.update(
+                _chat_inference_options(request, request_destination, session_name)
             )
             response = await asyncio.to_thread(
                 llm_service.generate,
@@ -10495,6 +11375,7 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                 {"index": idx_val, "text": text_val, "timestamp": ts_val}
             )
 
+        private_memory_investigation.redact_inline_metadata(response)
         metadata_update = dict(response.get("metadata") or {})
         metadata_update["workflow"] = {
             "name": workflow_config["name"],
@@ -10593,11 +11474,20 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                 session_id=session_name,
                 source="chat",
             )
-        if rag_metadata:
+        if rag_globally_enabled and (text_rag_enabled or vision_rag_enabled):
             rag_section = metadata_update.get("rag")
             if not isinstance(rag_section, dict):
                 rag_section = {}
-            rag_section.setdefault("matches", rag_metadata)
+            rag_section["matches"] = rag_metadata
+            rag_section["status"] = (
+                "unavailable"
+                if rag_progress_failed or (text_search_unavailable and not rag_metadata)
+                else "matched"
+                if rag_metadata
+                else "empty"
+            )
+            if text_search_unavailable:
+                rag_section["unavailable_sources"] = ["text_index"]
             rag_section.setdefault("top_k", rag_top_k)
             rag_section.setdefault("clip_top_k", rag_clip_top_k)
             rag_section.setdefault("min_similarity", rag_min_similarity)
@@ -10638,7 +11528,7 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                 session_id=session_id,
                 response_text=text,
                 metadata=dict(metadata_update),
-                raw_response=dict(response),
+                raw_response=private_memory_investigation.observer_response(response),
             ),
         )
         pending_title = consume_pending_title(session_name)
@@ -10680,13 +11570,15 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
             response["tools_used"] = await _register_tool_proposals(
                 request,
                 tools=tool_payloads,
+                reviewed_matches=rag_metadata,
+                recall_question=chat_request.message,
                 session_id=session_name,
                 message_id=msg_id,
                 model=chat_request.model,
                 mode=mode_used,
                 default_agent=msg_id or session_id,
                 force_tool_review=chat_request.force_tool_review,
-                allowed_tool_names=capability_scope.get("tool_names") or [],
+                allowed_tool_names=_permitted_proposal_names(capability_scope),
                 ignore_existing_signatures=regeneration_history is not None,
                 persist_events=regeneration_history is None,
                 defer_auto_decisions=regeneration_history is not None,
@@ -11022,6 +11914,11 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
             context=pydantic_ctx,
         )
     except HTTPException as exc:
+        if (
+            isinstance(exc.detail, dict)
+            and exc.detail.get("code") == "recall_review_required"
+        ):
+            raise
         if regeneration_history is not None and not regeneration_committed:
             _discard_tool_registry_records(request.app, regeneration_new_registry_ids)
             if regeneration_original_context is not None:
@@ -11072,6 +11969,7 @@ class ChatContinueRequest(BaseModel):
     message_id: str
     model: Optional[str] = None
     tools: Optional[list[dict[str, Any]]] = None
+    retry_failed_continuation_attempt: Optional[int] = Field(default=None, ge=1)
     thinking: Optional[Union[bool, str, float]] = None
     max_output_tokens: Optional[int] = Field(default=None, ge=1, le=2_000_000)
     mode: Optional[str] = None
@@ -11552,6 +12450,23 @@ def _tool_continuation_round_limit(request: Request) -> int:
     return max(1, min(parsed, 64))
 
 
+def _tool_round_budget_note(limit: int, current_round: int = 0) -> str:
+    remaining = max(0, limit - current_round)
+    progress = (
+        f"Tool follow-up round {current_round} of {limit}; "
+        f"{remaining} further tool-result follow-up round(s) remain. "
+        if current_round
+        else f"This user turn allows at most {limit} tool-result follow-up rounds. "
+    )
+    return (
+        progress + f"Round {limit} is reserved for a final answer without more tools. "
+        "Finish sooner once you have enough evidence. Reuse completed results, "
+        "avoid equivalent searches, and batch independent reads when useful. "
+        "If a lookup fails, use available evidence and state the gap; do not invent "
+        "unread file contents."
+    )
+
+
 def _normalized_tool_continue_events(
     tool_events: Any,
     *,
@@ -11758,6 +12673,63 @@ def _saved_terminal_tool_event(
     return canonical
 
 
+def _prior_continuation_tool_events(
+    app,
+    target_entry: Dict[str, Any],
+    current_events: list[dict[str, Any]],
+    *,
+    session_id: str,
+    message_id: str,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Recover bounded earlier evidence from server-owned results, never client text."""
+    seen = {str(event.get("id") or "") for event in current_events}
+    prior = []
+    for event in reversed(_tool_entries(target_entry.get("tools"))):
+        request_id = str(event.get("id") or event.get("request_id") or "")
+        if not request_id or request_id in seen:
+            continue
+        seen.add(request_id)
+        canonical = _saved_terminal_tool_event(
+            app, event, session_id=session_id, message_id=message_id
+        )
+        if canonical is None:
+            continue
+        # Private investigations have a separate, one-use approval/continuation lane.
+        if canonical["name"] == private_memory_investigation.TOOL:
+            continue
+        prior.append(canonical)
+        if len(prior) >= limit:
+            break
+    return list(reversed(prior))
+
+
+def _text_only_continuation_context(context: ServiceContext) -> ServiceContext:
+    excluded_keys = {
+        "capture_policy",
+        "computer_use_disabled",
+        "continuation",
+        "tool_approval",
+        "tool_budget",
+        "turn_scope",
+        "workflow",
+    }
+
+    def keep_message(message: Any) -> bool:
+        if not isinstance(message, dict):
+            return False
+        metadata = message.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        return str(metadata.get("turn_message_key") or "") not in excluded_keys
+
+    return ServiceContext(
+        system_prompt=_strip_tool_guidance_prompt_hints(context.system_prompt),
+        messages=[message for message in context.messages if keep_message(message)],
+        tools=[],
+        metadata=dict(context.metadata),
+    )
+
+
 def _completed_tool_continuation_replay(
     *,
     session_id: str,
@@ -11874,6 +12846,18 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             status_code=409,
             detail="The saved assistant message was not found. Reload or regenerate the turn.",
         )
+    existing_target_entry = history_prefix[-1]
+    retry_attempt = payload.retry_failed_continuation_attempt
+    saved_meta = existing_target_entry.get("metadata") or {}
+    if retry_attempt is not None:
+        if history_has_later_messages or not saved_meta.get("tool_continued"):
+            raise HTTPException(
+                409, "Only the latest failed tool continuation can be retried."
+            )
+        saved_ids = saved_meta.get("tool_continue_request_ids")
+        if isinstance(saved_ids, list) and saved_ids:
+            # Load the exact batch from this round, even if the UI has older tools too.
+            payload.tools = [{"id": request_id} for request_id in saved_ids]
     _, message_mode_hint = _lookup_message_runtime_hints(
         session_name,
         payload.message_id,
@@ -11886,10 +12870,115 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
     continuation_destination = _request_data_destination(
         request.app, mode_used, payload.model
     )
+    private_events = [
+        event
+        for event in payload.tools or []
+        if isinstance(event, dict)
+        and _normalize_tool_name(event.get("name")) == private_memory_investigation.TOOL
+        and _tool_resolution_status(event.get("status")) == "invoked"
+    ]
+    if private_events:
+        if retry_attempt is not None:
+            raise HTTPException(
+                409, "A private investigation requires its own approval."
+            )
+        if (
+            len(private_events) != 1
+            or len(payload.tools) != 1
+            or history_has_later_messages
+        ):
+            raise HTTPException(
+                409, "Continue one current private investigation at a time."
+            )
+        event = private_events[0]
+        investigation = private_memory_investigation.require(
+            request,
+            event.get("id") or event.get("request_id"),
+            session_name,
+            target_message_id,
+            continuation_destination,
+            approved=True,
+        )
+        question = _last_user_text_from_messages(history_prefix)
+        if not question:
+            raise HTTPException(
+                409, "The question for this private investigation is unavailable."
+            )
+        request_id = event.get("id") or event.get("request_id")
+        model = investigation.model or payload.model
+
+        def permitted_destination():
+            destination = _request_data_destination(request.app, mode_used, model)
+            current = private_memory_investigation.require(
+                request,
+                request_id,
+                session_name,
+                target_message_id,
+                destination,
+                approved=True,
+            )
+            if current is not investigation:
+                raise HTTPException(
+                    409, "The private investigation changed. Ask again."
+                )
+            return destination
+
+        async def private_read(args=None):
+            return await _read_private_history_for_turn(
+                request, investigation, permitted_destination(), lookup=args
+            )
+
+        async def generate(evidence, available):
+            destination = permitted_destination()
+            try:
+                return await run_in_threadpool(
+                    private_memory_investigation.generate_answer,
+                    llm_service,
+                    destination.get("endpoint"),
+                    model,
+                    question,
+                    {**evidence, "followup_available": available},
+                )
+            except Exception:
+                raise HTTPException(
+                    503, "The local model could not answer this private investigation."
+                ) from None
+
+        try:
+            answer = await private_memory_investigation.answer_with_followup(
+                investigation, private_read, generate
+            )
+        except private_memory_investigation.InvalidFollowup:
+            raise HTTPException(
+                409, "The model requested a lookup outside this approved investigation."
+            ) from None
+        permitted_destination()
+        meta = {
+            "status": "complete",
+            "tool_continued": True,
+            "tool_response_pending": False,
+            "private_memory_history": True,
+        }
+        notice = private_memory_investigation.NOTICE
+        private_memory_investigation.release(
+            request, event.get("id") or event.get("request_id")
+        )
+        _update_conversation_entry(
+            session_name, target_message_id, {"text": notice, "metadata": meta}
+        )
+        # A direct no-store response bypasses normal chat streaming and saved model context.
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(
+            {"message": notice, "private_memory_answer": answer, "metadata": meta},
+            headers={"Cache-Control": "no-store"},
+        )
     capability_scope_present, saved_capability_scope = _lookup_message_capability_scope(
         session_name,
         payload.message_id,
     )
+    if retry_attempt is not None and saved_capability_scope is None:
+        raise HTTPException(409, "The saved tool scope is unavailable for this retry.")
     if capability_scope_present and saved_capability_scope is None:
         raise HTTPException(
             status_code=409,
@@ -11913,6 +13002,7 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
     )
     continuation_tool_filter_snapshot = _capture_turn_tool_filter_snapshot(
         verified_enabled_modules=saved_enabled_modules_override,
+        owner_chat=is_private_memory_request(request),
     )
     current_workflow_name = (
         str(saved_capability_scope.get("workflow") or "").strip()
@@ -11964,7 +13054,7 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
     if saved_capability_scope is not None:
         allowed_tool_names = {
             _normalize_tool_name(name)
-            for name in (saved_capability_scope.get("tool_names") or [])
+            for name in _permitted_proposal_names(saved_capability_scope)
             if _normalize_tool_name(name)
         }
         validated_tool_events: list[dict[str, Any]] = []
@@ -11991,11 +13081,24 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 )
                 continue
             canonical_name = _normalize_tool_name(canonical.get("name"))
+            if (
+                retry_attempt is not None
+                and canonical_name == private_memory_investigation.TOOL
+            ):
+                raise HTTPException(
+                    409, "A private investigation requires its own approval."
+                )
             if canonical_name not in allowed_tool_names:
-                if not (
+                privacy_route = (
                     canonical_name == "route_to_local_model"
                     and canonical.get("origin") == "privacy_preflight"
-                ):
+                )
+                declined_history = (
+                    canonical_name == private_memory_investigation.TOOL
+                    and "recall" in allowed_tool_names
+                    and _tool_resolution_status(canonical.get("status")) == "denied"
+                )
+                if not (privacy_route or declined_history):
                     invalid_tool_events.append(
                         str(canonical.get("id") or canonical_name or "unknown")
                     )
@@ -12003,6 +13106,10 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 canonical["host_proposed_outside_model_scope"] = True
             validated_tool_events.append(canonical)
         if invalid_tool_events:
+            if retry_attempt is not None:
+                raise HTTPException(
+                    409, "The saved tool results are unavailable for this retry."
+                )
             replay = _completed_tool_continuation_replay(
                 session_id=session_name,
                 message_id=str(payload.message_id or "").strip(),
@@ -12020,10 +13127,31 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             )
         tool_events = validated_tool_events
         payload.tools = validated_tool_events
-    _require_external_safe_recall_results(tool_events, continuation_destination)
-    _require_local_graph_results(
-        tool_events, continuation_destination, session_id=session_name
+    prior_tool_events = _prior_continuation_tool_events(
+        request.app,
+        existing_target_entry,
+        tool_events,
+        session_id=session_name,
+        message_id=target_message_id,
     )
+    evidence_tool_events = [*prior_tool_events, *tool_events]
+    # Clients may send the entire chain; keep its newest outcome visible in fallbacks.
+    outcome_tool_events = [*reversed(tool_events), *reversed(prior_tool_events)]
+    _require_external_safe_recall_results(
+        evidence_tool_events, continuation_destination
+    )
+    _require_local_graph_results(
+        evidence_tool_events, continuation_destination, session_id=session_name
+    )
+    if prior_tool_events:
+        # Separate context blocks still share the same aggregate graph input limit.
+        graph_evidence = [
+            event
+            for event in evidence_tool_events
+            if event["name"] == "graph.query" and event["status"] == "invoked"
+        ]
+        if graph_evidence:
+            _tool_events_prompt_text(graph_evidence)
     _require_external_safe_recall_history(
         request.app,
         history_prefix,
@@ -12092,16 +13220,6 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
         include_ids=False,
     )
 
-    def _history_target_entry() -> Optional[Dict[str, Any]]:
-        for entry in history_prefix or []:
-            if not isinstance(entry, dict):
-                continue
-            if str(entry.get("id") or "").strip() == target_message_id:
-                return entry
-        return None
-
-    existing_target_entry = _history_target_entry()
-
     def _latest_target_entry() -> Optional[Dict[str, Any]]:
         latest_prefix, latest_found, _ = _conversation_history_through_message(
             session_name,
@@ -12116,6 +13234,116 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 return entry
         return existing_target_entry
 
+    pending_at_start = set(
+        _unresolved_tool_proposals_for_message(
+            request.app, session_name, target_message_id, existing_target_entry
+        )
+    )
+
+    def _consumed_tool_ids(metadata: Dict[str, Any]) -> set[str]:
+        consumed_ids = set()
+        for key in (
+            "tool_continue_evidence_request_ids",
+            "tool_continue_request_ids",
+        ):
+            values = metadata.get(key)
+            if isinstance(values, list):
+                consumed_ids.update(str(value).strip() for value in values if value)
+        return consumed_ids
+
+    def _completion_ordered_tool_ids(
+        entry: Dict[str, Any], request_ids: Iterable[str] | None = None
+    ) -> list[str]:
+        saved_order = {}
+        for index, tool in enumerate(_tool_entries(entry.get("tools"))):
+            request_id = str(tool.get("id") or tool.get("request_id") or "")
+            if not request_id:
+                continue
+            timestamp = tool.get("timestamp")
+            if not isinstance(timestamp, (int, float)) or not (
+                float("-inf") < timestamp < float("inf")
+            ):
+                timestamp = 0
+            saved_order[request_id] = (timestamp, index)
+        ordered = sorted(saved_order, key=saved_order.__getitem__)
+        if request_ids is None:
+            return ordered
+        requested = list(dict.fromkeys(request_ids))
+        requested_set = set(requested)
+        # Terminal updates refresh the saved timestamp even when a proposal's
+        # position stays unchanged. Legacy rows retain their saved list order.
+        return [value for value in ordered if value in requested_set] + [
+            value for value in requested if value not in saved_order
+        ]
+
+    def _outstanding_tool_steps(
+        entry: Dict[str, Any], metadata: Dict[str, Any]
+    ) -> list[str]:
+        pending_ids = set(
+            _unresolved_tool_proposals_for_message(
+                request.app, session_name, target_message_id, entry
+            )
+        )
+        consumed_ids = _consumed_tool_ids(metadata)
+        # Match the bounded evidence receipt's horizon. Evicted old results are
+        # not newly outstanding; pending calls stay tracked regardless of age.
+        known_ids = (
+            pending_ids
+            | pending_at_start
+            | set(_completion_ordered_tool_ids(entry)[-256:])
+        )
+        outstanding = []
+        for request_id in known_ids - {""}:
+            terminal = _saved_terminal_tool_event(
+                request.app,
+                {"id": request_id},
+                session_id=session_name,
+                message_id=target_message_id,
+            )
+            if (terminal is None and request_id in pending_ids) or (
+                terminal is not None and request_id not in consumed_ids
+            ):
+                outstanding.append(request_id)
+        return outstanding
+
+    def _completed_final_answer(entry: Dict[str, Any]) -> str:
+        metadata = entry.get("metadata")
+        if not isinstance(metadata, dict):
+            return ""
+        if (
+            metadata.get("status") not in {"complete", "completed"}
+            or metadata.get("tool_continued") is not True
+            or metadata.get("tool_continuation_final_answer") is False
+            or any(
+                metadata.get(key)
+                for key in (
+                    "tool_response_pending",
+                    "inline_tool_continuation_pending",
+                    "tool_result_continuation_pending",
+                    "error",
+                    "empty_response",
+                    "empty_tool_continuation",
+                    "unresolved_tool_loop",
+                    "output_truncated",
+                    "tool_free_turn_failed",
+                    "tool_result_text_retry_failed",
+                    "continuation_stop_reason",
+                    "continuation_superseded",
+                    "tool_continuation_limit_reached",
+                )
+            )
+            or _response_indicates_tool_stop({"metadata": metadata})
+            or (
+                metadata.get("tool_continuation_final_answer") is not True
+                and _outstanding_tool_steps(entry, metadata)
+            )
+        ):
+            return ""
+        # Older ordinary answers lack the explicit final-round marker.
+        return _scrub_tool_placeholder_text(
+            entry.get("text") or entry.get("content") or ""
+        ).strip()
+
     def _stopped_continuation_response(
         *,
         reason: str,
@@ -12123,10 +13351,20 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
         round_count: int | None = None,
     ) -> ChatResponse:
         target_entry = _latest_target_entry() or {}
+        if _completed_final_answer(target_entry):
+            # A late batch must never change an authoritative final answer.
+            raise HTTPException(409, "This tool turn already has its final answer.")
         existing_text = _scrub_tool_placeholder_text(
             target_entry.get("text") or target_entry.get("content") or ""
         )
         stopped_text = existing_text.strip() or fallback_text
+        if reason == "tool_continuation_round_limit":
+            outcomes = _tool_outcome_summary_lines(outcome_tool_events)
+            stopped_text = fallback_text
+            if outcomes:
+                stopped_text += "\n\nCompleted tool outcomes:\n" + "\n".join(
+                    f"- {line}" for line in outcomes
+                )
         existing_meta = target_entry.get("metadata")
         metadata = dict(existing_meta) if isinstance(existing_meta, dict) else {}
         metadata.update(
@@ -12135,6 +13373,7 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 "tool_continued": True,
                 "tool_response_pending": None,
                 "inline_tool_continuation_pending": None,
+                "tool_result_continuation_pending": None,
                 "continuation_stop_reason": reason,
             }
         )
@@ -12142,6 +13381,11 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             metadata["continuation_superseded"] = True
         if reason == "tool_continuation_round_limit":
             metadata["tool_continuation_limit_reached"] = True
+            for key in ("empty_response", "empty_response_reason"):
+                metadata[key] = None
+            if metadata.get("category") == "empty_response":
+                metadata["category"] = None
+                metadata["hint"] = None
         if round_count is not None:
             metadata["tool_continuation_rounds"] = round_count
         trace_time = time.time()
@@ -12169,6 +13413,23 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             fallback_text="Continuation stopped because a newer conversation turn was sent.",
         )
 
+    final_answer = _completed_final_answer(existing_target_entry)
+    if final_answer and retry_attempt is None and saved_capability_scope is not None:
+        consumed_ids = _consumed_tool_ids(saved_meta)
+        incoming_ids = {str(event.get("id") or "") for event in tool_events}
+        if incoming_ids and "" not in incoming_ids and incoming_ids <= consumed_ids:
+            # Clients may queue a full chain and its latest batch concurrently.
+            return ChatResponse(
+                message=final_answer,
+                thought="",
+                tools_used=[],
+                metadata=dict(saved_meta),
+                context=ContextSchema(**context.to_dict()),
+            )
+        raise HTTPException(409, "This tool turn already has its final answer.")
+
+    retry_failed_answer = False
+    retry_partial_answer = False
     if tool_continue_signature and existing_target_entry:
         existing_meta = existing_target_entry.get("metadata")
         if isinstance(existing_meta, dict):
@@ -12194,12 +13455,45 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             already_continued = bool(existing_meta.get("tool_continued"))
             still_pending = existing_meta.get("tool_response_pending") is True
             if signature_matches and already_continued and not still_pending:
+                saved_attempt = existing_meta.get(
+                    "tool_continuation_attempt",
+                    existing_meta.get("tool_continuation_rounds"),
+                )
+                partial_answer_failed = (
+                    existing_meta.get("status") == "partial"
+                    and existing_meta.get("continuation_stop_reason")
+                    == "empty_after_tool_results"
+                    and existing_meta.get("empty_tool_continuation") is True
+                )
+                retry_failed_answer = (
+                    retry_attempt is not None
+                    and retry_attempt == saved_attempt
+                    and (
+                        existing_meta.get("status") == "error" or partial_answer_failed
+                    )
+                )
+                retry_partial_answer = retry_failed_answer and partial_answer_failed
+                if retry_attempt is not None and (
+                    not isinstance(saved_attempt, int) or retry_attempt > saved_attempt
+                ):
+                    raise HTTPException(
+                        409, "The failed continuation attempt has changed."
+                    )
+                if (
+                    retry_attempt == saved_attempt
+                    and existing_meta.get("status") == "partial"
+                    and not partial_answer_failed
+                ):
+                    raise HTTPException(
+                        409,
+                        "Only a missing answer after completed tools can be retried.",
+                    )
                 existing_text = _scrub_tool_placeholder_text(
                     existing_target_entry.get("text")
                     or existing_target_entry.get("content")
                     or ""
                 )
-                if existing_text.strip():
+                if existing_text.strip() and not retry_failed_answer:
                     return ChatResponse(
                         message=existing_text,
                         thought="",
@@ -12208,20 +13502,22 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                         context=ContextSchema(**context.to_dict()),
                     )
 
-    continuation_rounds = 1
-    if existing_target_entry:
-        existing_meta = existing_target_entry.get("metadata")
-        if isinstance(existing_meta, dict):
-            try:
-                continuation_rounds = (
-                    max(
-                        0,
-                        int(existing_meta.get("tool_continuation_rounds") or 0),
-                    )
-                    + 1
-                )
-            except (TypeError, ValueError):
-                continuation_rounds = 1
+    if retry_attempt is not None and not retry_failed_answer:
+        raise HTTPException(
+            409, "The tool batch does not match the failed continuation."
+        )
+
+    try:
+        previous_rounds = max(0, int(saved_meta.get("tool_continuation_rounds") or 0))
+    except (TypeError, ValueError):
+        previous_rounds = 0
+    # Retrying model delivery uses the same tool round and a fresh attempt number.
+    continuation_rounds = (
+        previous_rounds if retry_failed_answer else previous_rounds + 1
+    )
+    previous_attempt = saved_meta.get("tool_continuation_attempt")
+    if not isinstance(previous_attempt, int) or previous_attempt < previous_rounds:
+        previous_attempt = previous_rounds
     continuation_round_limit = _tool_continuation_round_limit(request)
     if continuation_rounds > continuation_round_limit:
         return _stopped_continuation_response(
@@ -12232,6 +13528,63 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             ),
             round_count=continuation_round_limit,
         )
+    final_tool_round = continuation_rounds == continuation_round_limit
+    answer_only = final_tool_round or retry_partial_answer
+    evidence_request_ids = _completion_ordered_tool_ids(
+        existing_target_entry,
+        sorted(_consumed_tool_ids(saved_meta))
+        + [event["id"] for event in evidence_tool_events if event.get("id")],
+    )[-256:]
+    continuation_receipt = {
+        "tool_continuation_rounds": continuation_rounds,
+        "tool_continuation_round_limit": continuation_round_limit,
+        "tool_continuation_rounds_remaining": max(
+            0, continuation_round_limit - continuation_rounds
+        ),
+        "tool_continuation_attempt": previous_attempt + 1,
+        "tool_continue_signature": tool_continue_signature,
+        "tool_continue_semantic_signature": tool_continue_semantic_signature,
+        "tool_continue_signature_sha256": tool_continue_signature_sha256,
+        "tool_continue_semantic_signature_sha256": tool_continue_semantic_signature_sha256,
+        "tool_continue_request_ids": [
+            event["id"] for event in tool_events if event.get("id")
+        ],
+        "tool_continue_evidence_request_ids": evidence_request_ids,
+    }
+
+    async def record_generation_error(
+        detail: str,
+        category: str,
+        status_code: int,
+        *,
+        message: str | None = None,
+    ) -> None:
+        if _conversation_message_has_later_entries(session_name, target_message_id):
+            return
+        metadata = {
+            **continuation_receipt,
+            "status": "error",
+            "error": detail,
+            "category": category,
+            "status_code": status_code,
+            "tool_continued": True,
+            "tool_response_pending": None,
+            "tool_result_continuation_pending": None,
+            "inline_tool_continuation_pending": None,
+        }
+        _update_conversation_entry(
+            session_name,
+            target_message_id,
+            {
+                "text": message or detail,
+                "metadata": metadata,
+                "updated_at": time.time(),
+            },
+        )
+        await _publish_chat_response_status(
+            request.app, session_name, target_message_id, metadata
+        )
+
     _update_conversation_entry(
         session_name,
         payload.message_id,
@@ -12264,14 +13617,23 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 allow_auto_start=True,
             )
         except Exception as exc:
-            _mark_conversation_message_error_if_pending(
-                session_name,
-                payload.message_id,
-                detail=str(exc),
-                status_code=409,
-                category="provider_resolution_error",
+            provider = _effective_provider_for_runtime(
+                request.app.state.config, requested_model=payload.model
             )
-            raise HTTPException(status_code=409, detail=str(exc))
+            # Only return fixed readiness instructions to the client. Adapter
+            # exceptions can contain a private endpoint or other request details.
+            detail = str(exc)
+            readiness_messages = (
+                f"No model is loaded for {provider}. Load one in the runtime panel.",
+                f"{provider} server is not running. Start it in the runtime panel.",
+            )
+            message = (
+                detail
+                if detail in readiness_messages
+                else "Check the local server and selected model in the runtime panel."
+            )
+            await record_generation_error(message, "provider_resolution_error", 409)
+            raise HTTPException(status_code=409, detail=message) from exc
         if isinstance(provider_target, dict):
             effective_mode = "server"
             resolved_model = provider_target.get("model")
@@ -12455,6 +13817,41 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
         mode=effective_mode,
     )
 
+    if prior_tool_events:
+        _add_turn_system_message(
+            generation_ctx,
+            "prior_tool_results",
+            "Earlier completed steps in this same turn. Reuse this evidence; "
+            "do not repeat completed work.\n\n"
+            + _tool_events_prompt_text(
+                prior_tool_events,
+                model=effective_model,
+                mode=effective_mode,
+                result_char_budget=2000,
+            ),
+            metadata={
+                "tool_results": True,
+                "recall_result_refs": [
+                    {
+                        "id": event["id"],
+                        "session_id": session_name,
+                        "message_id": payload.message_id,
+                    }
+                    for event in prior_tool_events
+                    if event["name"] == "recall" and event["status"] == "invoked"
+                ],
+                "graph_result_refs": [
+                    {
+                        "id": event["id"],
+                        "session_id": session_name,
+                        "message_id": payload.message_id,
+                    }
+                    for event in prior_tool_events
+                    if event["name"] == "graph.query" and event["status"] == "invoked"
+                ],
+            },
+        )
+
     if tool_prompt_text:
         _add_turn_system_message(
             generation_ctx,
@@ -12500,6 +13897,12 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
 
     _add_turn_system_message(
         generation_ctx,
+        "tool_budget",
+        _tool_round_budget_note(continuation_round_limit, continuation_rounds),
+        metadata={"tool_budget": True},
+    )
+    _add_turn_system_message(
+        generation_ctx,
         "continuation",
         (
             "Continue from the tool output. Never repeat a successful state-changing "
@@ -12510,6 +13913,39 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
         ),
         metadata={"continuation": True},
     )
+
+    if answer_only:
+        # Reserve the last permitted generation for an answer, not another tool cycle.
+        generation_ctx = _text_only_continuation_context(generation_ctx)
+        provider_tool_definitions = []
+        response_format = _resolve_route_response_format(
+            None,
+            harmony_enabled=_config_allows_harmony_for_model(
+                request.app.state.config, effective_model
+            ),
+            model_name=effective_model,
+        )
+        if final_tool_round:
+            _add_turn_system_message(
+                generation_ctx,
+                "tool_round_final_answer",
+                _tool_round_budget_note(continuation_round_limit, continuation_rounds)
+                + "This is the final tool-continuation round. Answer the user's request "
+                "now using the completed tool results, including earlier steps. Do not "
+                "request or invoke tools. State any remaining gaps plainly, distinguish "
+                "scheduled work from completed work, and do not claim unperformed actions.",
+                metadata={"continuation": True},
+            )
+        else:
+            _add_turn_system_message(
+                generation_ctx,
+                "retry_partial_tool_answer",
+                "The user requested another attempt at the missing answer. Tool steps "
+                "are already finished. Answer from their saved evidence, including "
+                "earlier successful results, and state failed or unavailable parts "
+                "plainly. Do not invent unread file contents or request or invoke tools.",
+                metadata={"continuation": True},
+            )
 
     previous_service_mode = getattr(llm_service, "mode", mode_used)
     llm_service.mode = effective_mode
@@ -12548,9 +13984,8 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 workflow_name=workflow_config["name"],
             )
             generate_kwargs["capture_raw_api"] = True
-        generate_kwargs["_data_policy"] = DataPolicy(
-            external=continuation_destination["external"],
-            allow_remote_query=continuation_destination["allow_remote_query"],
+        generate_kwargs.update(
+            _chat_inference_options(request, continuation_destination, session_name)
         )
         response = await asyncio.to_thread(
             llm_service.generate,
@@ -12569,12 +14004,11 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             output_token_limit,
         )
     except Exception as exc:
-        _mark_conversation_message_error_if_pending(
-            session_name,
-            payload.message_id,
-            detail=str(exc),
-            status_code=500,
-            category="continuation_error",
+        await record_generation_error(
+            str(exc),
+            "continuation_error",
+            500,
+            message="The model could not finish the response after the tool completed.",
         )
         raise HTTPException(status_code=500, detail=str(exc))
     finally:
@@ -12587,13 +14021,34 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             round_count=continuation_rounds,
         )
 
+    if answer_only:
+        response_meta = dict(response.get("metadata") or {})
+        if final_tool_round:
+            response_meta["tool_continuation_final_answer"] = True
+        if retry_partial_answer:
+            response_meta["retry_without_tools"] = True
+            response_meta["tool_result_text_retry"] = True
+            response_meta["partial_answer_retry"] = True
+        if response.get("tools_used") or _response_indicates_tool_stop(response):
+            response_meta["tool_requests_suppressed"] = True
+            response_meta["tool_result_text_retry_failed"] = True
+            response["tools_used"] = []
+            response["text"] = ""
+        response["metadata"] = response_meta
+
     def _tool_signature(entry: Dict[str, Any]) -> Optional[tuple[str, str]]:
         if not isinstance(entry, dict):
             return None
-        name = entry.get("name")
+        name = _normalize_tool_name(entry.get("name"))
         if not isinstance(name, str) or not name.strip():
             return None
         args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
+        if name in {"list_dir", "read_file"}:
+            # Saved proposals include defaults; a model may omit those on a retry.
+            try:
+                args = normalize_tool_args(name, args)
+            except (TypeError, ValueError):
+                pass
         try:
             args_key = json.dumps(args, sort_keys=True, ensure_ascii=False)
         except Exception:
@@ -12611,8 +14066,26 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
 
     # Guard against tool-call loops: if the model only re-proposes the same tools
     # after we already supplied results, retry once with tools disabled.
+    last_file_change = max(
+        (
+            index
+            for index, tool in enumerate(evidence_tool_events)
+            if _tool_entry_name(tool) in {"write_file", "shell.exec", "patch.apply"}
+            and _tool_resolution_status(tool.get("status"))
+            in {"invoked", "error", "timeout", "cancelled"}
+        ),
+        default=-1,
+    )
+    stale_file_read_ids = {
+        str(tool.get("id") or "")
+        for tool in evidence_tool_events[: max(0, last_file_change)]
+        if _tool_entry_name(tool) in {"list_dir", "read_file"}
+    }
     provided_tool_sigs = set()
     for tool in payload.tools or []:
+        if str(tool.get("id") or "") in stale_file_read_ids:
+            # Invalidate only pre-write reads; a completed verification still counts.
+            continue
         sig = _tool_signature(tool) if isinstance(tool, dict) else None
         if sig:
             provided_tool_sigs.add(sig)
@@ -12774,23 +14247,25 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 return False
         return True
 
-    def _all_provided_tools_completed_successfully() -> bool:
-        supplied_tools = payload.tools or []
-        return bool(supplied_tools) and all(
-            _tool_entry_completed_successfully(entry) for entry in supplied_tools
+    def _has_successful_tool_evidence() -> bool:
+        # A failed final lookup must not discard useful earlier results in this turn.
+        return any(
+            _tool_entry_completed_successfully(entry) for entry in evidence_tool_events
         )
 
     def _response_needs_tool_result_text_retry(resp: Dict[str, Any]) -> bool:
-        if not _all_provided_tools_completed_successfully():
+        if not _has_successful_tool_evidence():
             return False
         if resp.get("tools_used"):
             return False
         response_meta = (
             resp.get("metadata") if isinstance(resp.get("metadata"), dict) else {}
         )
-        if response_meta.get("error") or response_meta.get("empty_response"):
+        if response_meta.get("error"):
             return False
-        return not _scrub_tool_placeholder_text(resp.get("text") or "")
+        return bool(response_meta.get("empty_response")) or not (
+            _scrub_tool_placeholder_text(resp.get("text") or "")
+        )
 
     def _tool_result_excerpt(result_value: Any) -> Optional[str]:
         if isinstance(result_value, str):
@@ -12848,7 +14323,11 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             status_key = _normalize_tool_status(entry.get("status"))
             if status_key == "invoked" and _tool_result_has_error(entry.get("result")):
                 status_key = "error"
-            excerpt = _tool_result_excerpt(entry.get("result"))
+            excerpt = (
+                _recall_value_outcome_excerpt(entry.get("result"))
+                if tool_name == "recall" and status_key == "invoked"
+                else None
+            ) or _tool_result_excerpt(entry.get("result"))
             if not excerpt:
                 excerpt = _compact_summary_text(entry.get("error"))
 
@@ -12884,42 +14363,17 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
 
     repeat_tool_loop = _is_repeat_tool_loop(response)
     successful_result_needs_text = _response_needs_tool_result_text_retry(response)
-    if repeat_tool_loop or successful_result_needs_text:
+    if not answer_only and (repeat_tool_loop or successful_result_needs_text):
         try:
-            retry_messages: list[Dict[str, Any]] = []
-            excluded_turn_keys = {
-                "capture_policy",
-                "computer_use_disabled",
-                "continuation",
-                "tool_approval",
-                "turn_scope",
-                "workflow",
-            }
-            for message in generation_ctx.messages:
-                if not isinstance(message, dict):
-                    continue
-                message_meta = (
-                    message.get("metadata")
-                    if isinstance(message.get("metadata"), dict)
-                    else {}
-                )
-                if str(message_meta.get("turn_message_key") or "").strip() in (
-                    excluded_turn_keys
-                ):
-                    continue
-                retry_messages.append(message)
-            retry_ctx = ServiceContext(
-                system_prompt=_strip_tool_guidance_prompt_hints(
-                    generation_ctx.system_prompt
-                ),
-                messages=retry_messages,
-                tools=[],
-                metadata=dict(generation_ctx.metadata),
-            )
+            retry_ctx = _text_only_continuation_context(generation_ctx)
             _add_turn_system_message(
                 retry_ctx,
                 "retry_without_tools",
-                "The requested tool has already finished. Answer from its supplied output in text only; do not request, propose, or invoke another tool.",
+                "The supplied tool steps have finished; some may have failed. "
+                "Answer the original request from the successful evidence, including "
+                "earlier steps, and state the failed or unavailable parts plainly. "
+                "Do not infer contents of unread files. Use text only; do not request, "
+                "propose, or invoke another tool.",
                 metadata={"continuation": True},
             )
             retry_prev_mode = getattr(llm_service, "mode", mode_used)
@@ -12972,7 +14426,7 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             pass
         if _is_repeat_tool_loop(response):
             unresolved_text = unresolved_loop_prefix
-            outcome_lines = _tool_outcome_lines(payload.tools or [])
+            outcome_lines = _tool_outcome_lines(outcome_tool_events)
             if outcome_lines:
                 unresolved_text = f"{unresolved_text}\n\n" + "\n".join(
                     f"- {line}" for line in outcome_lines
@@ -12983,7 +14437,7 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             response["metadata"] = retry_meta
 
     post_discovery_retry_applied = False
-    if _response_needs_post_discovery_persistence_retry(
+    if not answer_only and _response_needs_post_discovery_persistence_retry(
         messages=generation_ctx.messages,
         provided_tools=payload.tools or [],
         response=response,
@@ -13036,6 +14490,7 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             round_count=continuation_rounds,
         )
 
+    private_memory_investigation.redact_inline_metadata(response)
     _apply_reasoning_response_metadata(
         response,
         reasoning,
@@ -13050,6 +14505,15 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
         response.get("metadata") if isinstance(response.get("metadata"), dict) else {}
     )
     repeated_tool_requests = _response_repeats_provided_tools(response_tools_used)
+    if retry_failed_answer and not repeated_tool_requests:
+        # Keep new steps available without reexecuting a completed call in a mixed batch.
+        response_tools_used = [
+            tool
+            for tool in response_tools_used
+            if isinstance(tool, dict)
+            and _tool_signature(tool) not in provided_tool_sigs
+        ]
+        response["tools_used"] = response_tools_used
     response_tools_need_registration = _tools_require_resolution(response_tools_used)
     if (
         response_tools_used
@@ -13067,7 +14531,8 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 mode=mode_used,
                 default_agent=msg_id or session_name,
                 force_tool_review=payload.force_tool_review,
-                allowed_tool_names=capability_scope.get("tool_names") or [],
+                allowed_tool_names=_permitted_proposal_names(capability_scope),
+                stale_file_read_ids=stale_file_read_ids,
             )
         except Exception:
             pass
@@ -13157,6 +14622,13 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             response_meta.pop("tool_result_continuation_pending", None)
             response["metadata"] = response_meta
         text = _scrub_tool_placeholder_text(response.get("text") or "")
+        if (
+            payload.tools
+            and response_meta.get("empty_response")
+            and not response_meta.get("error")
+        ):
+            # Provider fallback prose is not an answer to the completed tool work.
+            text = ""
         if not text:
             response_metadata = response.get("metadata")
             response_meta = (
@@ -13164,7 +14636,7 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             )
             if repeated_tool_requests:
                 text = unresolved_loop_prefix
-                outcome_lines = _tool_outcome_lines(payload.tools or [])
+                outcome_lines = _tool_outcome_lines(outcome_tool_events)
                 if outcome_lines:
                     text = f"{text}\n\n" + "\n".join(
                         f"- {line}" for line in outcome_lines
@@ -13174,11 +14646,7 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 response["metadata"] = response_meta
             elif response_tools_used:
                 text = _resolved_tool_summary_text(response_tools_used)
-            elif (
-                response_meta.get("error")
-                or response_meta.get("empty_response")
-                or _response_has_visible_thoughts(response)
-            ):
+            elif response_meta.get("error"):
                 text = _apply_empty_response_fallback(
                     response,
                     default_text="I couldn't continue the response. Try regenerate.",
@@ -13186,12 +14654,22 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 )
             elif payload.tools:
                 text = unresolved_loop_prefix
-                outcome_lines = _tool_outcome_lines(payload.tools or [])
+                outcome_lines = _tool_outcome_lines(outcome_tool_events)
                 if outcome_lines:
                     text = f"{text}\n\n" + "\n".join(
                         f"- {line}" for line in outcome_lines
                     )
                 response_meta = dict(response.get("metadata") or {})
+                if response_meta.get(
+                    "empty_response"
+                ) or _response_has_visible_thoughts(response):
+                    response_meta["tool_answer_empty_reason"] = (
+                        response_meta.get("empty_response_reason") or "thought_only"
+                    )
+                    for key in ("empty_response", "empty_response_reason", "hint"):
+                        response_meta.pop(key, None)
+                    if response_meta.get("category") == "empty_response":
+                        response_meta.pop("category", None)
                 response_meta["empty_tool_continuation"] = True
                 response_meta["continuation_stop_reason"] = "empty_after_tool_results"
                 response_meta["unresolved_tool_loop"] = True
@@ -13225,7 +14703,7 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
         )
     status_value = _response_status_value(metadata_update)
     metadata_update["status"] = status_value
-    metadata_update["tool_continuation_rounds"] = continuation_rounds
+    metadata_update.update(continuation_receipt)
     metadata_update.setdefault("session_name", session_name)
     try:
         metadata_update.setdefault(
@@ -13268,16 +14746,56 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
     if mismatch_error:
         text = mismatch_error
         response["text"] = text
+    latest_tool_entry = _latest_target_entry() or existing_target_entry
     waiting_for_next_tool_turn = bool(
-        has_unresolved_response_tools or tool_result_continuation
+        has_unresolved_response_tools
+        or tool_result_continuation
+        or _outstanding_tool_steps(latest_tool_entry, metadata_update)
     )
     if waiting_for_next_tool_turn:
-        metadata_update.pop("tool_continued", None)
+        metadata_update["tool_continued"] = None
         metadata_update["tool_response_pending"] = True
         metadata_update["status"] = "pending"
     else:
         metadata_update.setdefault("tool_continued", True)
         metadata_update["tool_response_pending"] = None
+    if status_value != "error":
+        for key in _RESPONSE_FAILURE_METADATA_KEYS:
+            if key in saved_meta:
+                metadata_update.setdefault(key, None)
+    if metadata_update["status"] == "complete":
+        for key in (
+            "continuation_stop_reason",
+            "empty_tool_continuation",
+            "unresolved_tool_loop",
+            "tool_continuation_limit_reached",
+            "tool_result_text_retry_failed",
+            "tool_answer_empty_reason",
+        ):
+            if key in saved_meta:
+                metadata_update.setdefault(key, None)
+    # The store merges metadata and only deletes keys explicitly set to None.
+    if not tool_result_continuation:
+        metadata_update["tool_result_continuation_pending"] = None
+    if not inline_tool_result_continuation:
+        metadata_update["inline_tool_continuation_pending"] = None
+    ordinary_final_answer = bool(
+        not response_tools_used
+        and _completed_final_answer(
+            {
+                **latest_tool_entry,
+                "text": text,
+                "metadata": {
+                    **metadata_update,
+                    "tool_continuation_final_answer": None,
+                },
+            }
+        )
+    )
+    metadata_update["tool_continuation_final_answer"] = (
+        metadata_update.get("tool_continuation_final_answer") is True
+        or ordinary_final_answer
+    )
     saved_timing = next(
         (
             (entry.get("metadata") or {}).get("timing")
@@ -13293,20 +14811,6 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
     else:
         timing.pop("completed_at", None)
     metadata_update["timing"] = timing
-    if tool_continue_signature:
-        metadata_update["tool_continue_signature"] = tool_continue_signature
-    if tool_continue_semantic_signature:
-        metadata_update[
-            "tool_continue_semantic_signature"
-        ] = tool_continue_semantic_signature
-    if tool_continue_signature_sha256:
-        metadata_update[
-            "tool_continue_signature_sha256"
-        ] = tool_continue_signature_sha256
-    if tool_continue_semantic_signature_sha256:
-        metadata_update[
-            "tool_continue_semantic_signature_sha256"
-        ] = tool_continue_semantic_signature_sha256
     usage_stats = _normalize_usage_counts(
         (
             metadata_update.get("usage")
@@ -13490,6 +14994,7 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
 
 class MemoryItemUpsert(BaseModel):
     value: Any
+    create_only: bool = False
     importance: Optional[float] = None
     evergreen: Optional[bool] = None
     end_time: Optional[float] = None
@@ -13600,7 +15105,7 @@ def _vectorize_memory_key(
     }
     if not mirror_requested and not private_item:
         return None
-    value_text = _memory_value_to_text(item.get("value"))
+    value_text = _memory_value_to_text(memory_retrieval_value(item.get("value")))
     if not value_text:
         return None
     # Include the memory key + hint in the embedded text so key-based queries
@@ -13653,6 +15158,7 @@ def _vectorize_memory_key(
                 "vectorize": mirror_allowed,
                 "vectorized_at": time.time() if mirror_allowed else None,
                 "rag_doc_id": doc_id if mirror_allowed else None,
+                "restore_index_on_unarchive": False,
             },
         )
     return doc_id if mirror_allowed else None
@@ -13660,22 +15166,31 @@ def _vectorize_memory_key(
 
 def _forget_memory_key(request: Request, key: str) -> bool:
     mgr = request.app.state.memory_manager
-    item = mgr.get_item(key, include_pruned=True, touch=False)
-    if item is None:
-        return False
-    source = f"memory:{key}"
-    try:
-        service = _get_rag_service()
-        service.delete_source(source)
-    except Exception:
-        pass
-    mgr.update_item_fields(key, {"vectorize": False, "vectorized_at": None})
+    with mgr._persist_lock:
+        changed = mgr.update_item_fields(
+            key,
+            {
+                "vectorize": False,
+                "vectorized_at": None,
+                "restore_index_on_unarchive": False,
+            },
+        )
+        if changed is None:
+            return False
+        try:
+            _get_rag_service().delete_source(f"memory:{key}")
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Indexing is off. Search cleanup is incomplete. Retry to finish it.",
+            ) from exc
     return True
 
 
 @router.get("/memory")
 async def memory_list(
     request: Request,
+    response: Response,
     detailed: bool = False,
     for_external: bool = False,
     allow_protected: bool = False,
@@ -13700,6 +15215,18 @@ async def memory_list(
                 touch=False,
             )
         ]
+        if is_private_memory_request(request):
+            selection = await asyncio.to_thread(
+                current_source_states,
+                getattr(mgr, "_store_path", None),
+                [row["key"] for row in out],
+            )
+            for row in out:
+                state = selection.get(row["key"])
+                if state and state != "current":
+                    row["recall_selection"] = state
+            if selection:
+                response.headers["Cache-Control"] = "no-store"
         return {"items": out}
 
 
@@ -13738,6 +15265,11 @@ async def memory_graph(
         thread_summary=thread_summary,
         use_loaded_embeddings=use_loaded_embeddings,
     )
+    path = getattr(mgr, "_store_path", None)
+    if path and is_private_memory_request(request):
+        graph = await asyncio.to_thread(
+            MemoryConsolidation.extend_existing_projection, path, graph
+        )
     return {"graph": graph}
 
 
@@ -13775,6 +15307,8 @@ async def memory_get(
 async def memory_upsert(request: Request, key: str, payload: MemoryItemUpsert):
     mgr = request.app.state.memory_manager
     existing = mgr.store.get(key) if hasattr(mgr, "store") else None
+    if payload.create_only and existing is not None:
+        raise HTTPException(status_code=409, detail="Memory key already exists")
     was_vectorized = bool(
         isinstance(existing, dict)
         and (existing.get("vectorize") or existing.get("vectorized_at"))
@@ -13835,7 +15369,9 @@ async def memory_upsert(request: Request, key: str, payload: MemoryItemUpsert):
         item = mgr.get_item(key, include_pruned=True, touch=False) or item
     else:
         should_vectorize = (
-            bool(payload.vectorize) if "vectorize" in fields_set else was_vectorized
+            bool(payload.vectorize)
+            if "vectorize" in fields_set
+            else was_vectorized or bool(item.get("restore_index_on_unarchive"))
         )
         if (
             should_vectorize
@@ -13873,72 +15409,38 @@ async def memory_rename(request: Request, key: str, payload: MemoryRename):
             raise HTTPException(status_code=404, detail="not found")
         return {"key": key, **item}
 
-    store = getattr(mgr, "store", None)
-    if not isinstance(store, dict):
-        raise HTTPException(status_code=503, detail="memory store unavailable")
-    if new_key in store:
-        raise HTTPException(status_code=409, detail="target already exists")
-    existing = store.get(key)
-    if existing is None:
+    result = mgr.rename_item(key, new_key)
+    if result is None:
         raise HTTPException(status_code=404, detail="not found")
-
-    now = time.time()
-    if isinstance(existing, dict):
-        snapshot = copy.deepcopy(existing)
-    else:
-        snapshot = {
-            "value": existing,
-            "importance": 1.0,
-            "created_at": now,
-            "updated_at": now,
-            "last_accessed_at": now,
-        }
-
-    should_vectorize = bool(
-        isinstance(snapshot, dict)
-        and (snapshot.get("vectorize") or snapshot.get("vectorized_at"))
-        and snapshot.get("pruned_at") is None
-    )
-    if isinstance(snapshot, dict):
-        snapshot["updated_at"] = now
-        snapshot["last_accessed_at"] = now
-        snapshot["vectorize"] = True if should_vectorize else False
-        snapshot["vectorized_at"] = None
-        snapshot["rag_doc_id"] = None
-
-    if should_vectorize:
+    renamed, indexed = result
+    level = renamed.get("sensitivity")
+    item = renamed
+    if renamed.get("pruned_at") is None and (
+        indexed or level in {"protected", "secret"}
+    ):
         try:
-            _forget_memory_key(request, key)
+            doc_id = _vectorize_memory_key(
+                request,
+                new_key,
+                allow_protected=indexed and level == "protected",
+                allow_secret=indexed and level == "secret",
+            )
+        except (MemoryWriteConflict, PrivacyCleanupError):
+            raise
         except Exception:
-            pass
-
-    store.pop(key, None)
-    store[new_key] = snapshot
-    try:
-        mgr._persist()
-    except Exception:
-        pass
-    try:
-        mgr._emit_memory_hook(new_key, "rename_item", snapshot)
-    except Exception:
-        pass
-
-    if should_vectorize:
-        lvl = (
-            str(snapshot.get("sensitivity", "mundane")).lower()
-            if isinstance(snapshot, dict)
-            else "mundane"
-        )
-        _vectorize_memory_key(
-            request,
-            new_key,
-            allow_protected=lvl == "protected",
-            allow_secret=lvl == "secret",
-        )
-
-    item = mgr.get_item(new_key, include_pruned=True, touch=False)
-    if item is None:
-        raise HTTPException(status_code=500, detail="rename failed")
+            logger.warning("Unable to index renamed memory", exc_info=True)
+            return {
+                "key": new_key,
+                **renamed,
+                "retrieval_warning": "Memory renamed. Search indexing could not finish.",
+            }
+        item = mgr.get_item(new_key, include_pruned=True, touch=False) or renamed
+        if indexed and not doc_id:
+            return {
+                "key": new_key,
+                **item,
+                "retrieval_warning": "Memory renamed. Search indexing is unavailable or restricted by its current settings.",
+            }
     return {"key": new_key, **item}
 
 
@@ -14052,10 +15554,6 @@ async def memory_rag_exclude(request: Request, key: str, payload: MemoryRagToggl
 @router.delete("/memory/{key}")
 async def memory_delete(request: Request, key: str):
     mgr = request.app.state.memory_manager
-    try:
-        _forget_memory_key(request, key)
-    except Exception:
-        pass
     ok = mgr.delete_item(key)
     if not ok:
         raise HTTPException(status_code=404, detail="not found")
@@ -14154,11 +15652,23 @@ async def memory_archive(request: Request, key: str, payload: MemoryArchive):
     item = mgr.archive_item(key, payload.archived)
     if item is None:
         raise HTTPException(status_code=404, detail="not found")
-    if (
-        bool(item.get("vectorize") or item.get("vectorized_at"))
-        and item.get("pruned_at") is None
-    ):
-        _vectorize_memory_key(request, key, allow_protected=True, allow_secret=False)
+    if not payload.archived and item.get("restore_index_on_unarchive"):
+        # The source is already active. Report a projection failure separately
+        # and retain its indexing intent so the user can retry.
+        try:
+            indexed = _vectorize_memory_key(request, key)
+        except PrivacyCleanupError:
+            raise
+        except Exception:
+            logger.warning("Unable to restore memory retrieval index", exc_info=True)
+            indexed = None
+        item = mgr.get_item(key, touch=False) or item
+        if not indexed:
+            return {
+                "key": key,
+                **item,
+                "retrieval_warning": "Memory restored. Search indexing is unavailable or restricted by its current settings.",
+            }
     return {"key": key, **item}
 
 
@@ -14396,6 +15906,14 @@ async def invoke_tool(request: Request, payload: ToolInvoke):
     user = request.headers.get("X-User", "anonymous")
     raw_args = payload.args or {}
     tool_name = _normalize_tool_name(payload.name)
+    if tool_name == soul_tool.TOOL:
+        raise HTTPException(
+            403, "Soul authoring requires a proposal from an owner chat."
+        )
+    if private_memory_investigation.private_call(tool_name, raw_args):
+        raise HTTPException(
+            403, "Memory history requires a proposal from an owner-local chat."
+        )
     if tool_name not in tools.BUILTIN_TOOLS:
         suggestions = _suggest_tool_names(tool_name)
         suffix = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
@@ -14405,6 +15923,8 @@ async def invoke_tool(request: Request, payload: ToolInvoke):
         )
     workflow_name = normalize_tool_workflow(payload.workflow or WORKFLOW_TEXT)
     settings_payload = user_settings.load_settings()
+    if recall_requires_review(tool_name, settings_payload):
+        raise HTTPException(403, "Recall requires a tool proposal and approval.")
     if workflow_name == WORKFLOW_LIVE:
         if not tool_auto_invokable_in_workflow(
             tool_name, WORKFLOW_LIVE, settings_payload
@@ -14474,23 +15994,26 @@ async def invoke_tool(request: Request, payload: ToolInvoke):
             status_code=400,
             detail=_tool_invoke_error_detail(tool_name, raw_args, str(e)),
         )
-    except PermissionError:
+    except PermissionError as exc:
+        detail = str(exc).strip() or "Permission denied"
         tool_invocations_total.labels(tool_name, "forbidden").inc()
         log_tool_event(
             payload.session_id,
             tool_name,
             "forbidden",
             args=raw_args,
+            result=detail,
             message_id=payload.message_id or payload.chain_id,
         )
         _emit_tool_hook(
             tool_name,
             "forbidden",
             args=raw_args,
+            result=detail,
             session_id=payload.session_id,
             message_id=payload.message_id or payload.chain_id,
         )
-        raise HTTPException(status_code=403, detail="Invalid signature")
+        raise HTTPException(status_code=403, detail=detail)
     except KeyError:
         tool_invocations_total.labels(tool_name, "not_found").inc()
         log_tool_event(
@@ -14585,6 +16108,14 @@ async def propose_tool(request: Request, payload: ToolProposal):
     if not hasattr(request.app.state, "pending_tools"):
         request.app.state.pending_tools = {}
     tool_name = _normalize_tool_name(payload.name)
+    if tool_name == soul_tool.TOOL:
+        raise HTTPException(
+            403, "Soul authoring requires a proposal from an owner chat."
+        )
+    if private_memory_investigation.private_call(tool_name, payload.args):
+        raise HTTPException(
+            403, "Memory history requires a proposal from an owner-local chat."
+        )
     tool_args = _normalize_tool_args_for_proposal(tool_name, payload.args or {})
     target_session = payload.session_id
     target_message = payload.message_id or payload.chain_id
@@ -14618,6 +16149,8 @@ async def propose_tool(request: Request, payload: ToolProposal):
         "status": "proposed",
         "review_notification_emitted": _tool_resolution_notifications_enabled(),
     }
+    if recall_requires_review(tool_name, user_settings.load_settings()):
+        record["manual_review_required"] = True
     request.app.state.pending_tools[rid] = record
     try:
         await publish_console_event(
@@ -14632,6 +16165,11 @@ async def propose_tool(request: Request, payload: ToolProposal):
                 "message_id": record["message_id"],
                 "status": "proposed",
                 "session_id": record.get("session_id"),
+                **(
+                    {"manual_review_required": True}
+                    if record.get("manual_review_required")
+                    else {}
+                ),
             },
             default_agent=record.get("chain_id") or record.get("session_id"),
         )
@@ -14750,6 +16288,10 @@ async def _decide_tool_locked(request: Request, payload: ToolDecision):
             message_id=payload.message_id,
         )
     if terminal_rec:
+        if terminal_rec.get("name") == soul_tool.TOOL and not is_private_memory_request(
+            request
+        ):
+            raise HTTPException(403, "Manage Float's voice on the owner's device.")
         _validate_recorded_tool_binding(
             terminal_rec,
             name=payload.name,
@@ -14757,6 +16299,10 @@ async def _decide_tool_locked(request: Request, payload: ToolDecision):
             message_id=payload.message_id,
             chain_id=payload.chain_id,
         )
+        if _is_memory_graph_lookup(
+            terminal_rec.get("name"), terminal_rec.get("args")
+        ) and not is_private_memory_request(request):
+            raise HTTPException(403, "Read linked memory claims on the owner's device.")
         terminal_status = _tool_resolution_status(terminal_rec.get("status"))
         terminal_result = terminal_rec.get("result")
         if terminal_result is None:
@@ -14790,6 +16336,38 @@ async def _decide_tool_locked(request: Request, payload: ToolDecision):
         chain_id=payload.chain_id,
     )
 
+    soul_approval = None
+    if rec["name"] == soul_tool.TOOL:
+        if not is_private_memory_request(request):
+            raise HTTPException(403, "Manage Float's voice on the owner's device.")
+        destination = _trusted_tool_data_policy(
+            request.app,
+            payload.request_id,
+            rec.get("session_id"),
+            rec.get("message_id"),
+            for_soul_approval=True,
+        )
+        soul_approval = (destination or {}).get("soul_approval")
+        reviewed_args = (
+            payload.args if payload.args is not None else rec.get("args", {})
+        )
+        reviewed_digest = hashlib.sha256(
+            _tool_signature(soul_tool.TOOL, reviewed_args).encode()
+        ).hexdigest()
+        if not soul_approval or soul_approval["digest"] != reviewed_digest:
+            raise HTTPException(
+                409, "The voice observation differs from its original proposal."
+            )
+    if _is_memory_graph_lookup(
+        rec["name"], rec.get("args")
+    ) and not is_private_memory_request(request):
+        raise HTTPException(403, "Review linked memory claims on the owner's device.")
+    if rec["name"] == private_memory_investigation.TOOL and payload.decision == "deny":
+        if not is_private_memory_request(request):
+            raise HTTPException(
+                403, "Dismiss this private investigation on the owner's device."
+            )
+        private_memory_investigation.release(request, payload.request_id)
     if payload.decision == "deny":
         rec["status"] = "denied"
         # Provide a structured result payload so /chat/continue can advance after denials.
@@ -14849,11 +16427,43 @@ async def _decide_tool_locked(request: Request, payload: ToolDecision):
         )
         return {"status": "denied", "result": deny_result}
 
+    if rec["name"] == private_memory_investigation.TOOL:
+        destination = _request_data_destination(
+            request.app, rec.get("mode"), rec.get("model")
+        )
+        investigation = private_memory_investigation.require(
+            request,
+            payload.request_id,
+            rec.get("session_id"),
+            rec.get("message_id"),
+            destination,
+        )
+        await _read_private_history_for_turn(request, investigation, destination)
+        # Fetch again at continuation so erasure, expiry and visibility changes take effect.
+        investigation.approved = True
+        result = _tool_outcome_payload(
+            "invoked", data={"private_memory_history": True}, ok=True
+        )
+        _append_tool_event_to_conversation(
+            investigation.session,
+            investigation.message,
+            rec["name"],
+            {},
+            result,
+            status="invoked",
+            request_id=payload.request_id,
+        )
+        registry.pop(payload.request_id, None)
+        return {"status": "invoked", "result": result}
     # accept => invoke
     user = request.headers.get("X-User", "anonymous")
     raw_args = payload.args if payload.args is not None else rec.get("args", {})
     try:
         _, args = normalize_and_sanitize_tool_args(rec["name"], raw_args)
+        if rec["name"] == "recall" and (rec.get("args") or {}).get(
+            "include_source_ref"
+        ):
+            args["include_source_ref"] = True
     except ValueError as exc:
         rec["status"] = "error"
         error_text = str(exc)
@@ -14937,14 +16547,26 @@ async def _decide_tool_locked(request: Request, payload: ToolDecision):
     ) or _request_data_destination(request.app, None)
     action_context.update(mode=destination["mode"], endpoint=destination["endpoint"])
     try:
-        raw_result = await _invoke_registered_tool_in_thread(
-            request.app,
-            name=rec["name"],
-            user=user,
-            signature=signature,
-            action_context=action_context,
-            args=args,
+        owner_recall = (
+            (rec["name"] == "recall" or _is_memory_graph_lookup(rec["name"], args))
+            and rec.get("owner_recall_origin") is True
+            and private_memory_investigation.allowed(request, destination)
         )
+        scope = tools.memory.owner_reviewed_recall() if owner_recall else nullcontext()
+        if soul_approval is not None:
+            scope = soul_tool.approved_write(
+                soul_approval["revision"],
+                f"chat:{rec['session_id']}#{rec['message_id']}",
+            )
+        with scope:
+            raw_result = await _invoke_registered_tool_in_thread(
+                request.app,
+                name=rec["name"],
+                user=user,
+                signature=signature,
+                action_context=action_context,
+                args=args,
+            )
         _record_graph_result_scope(rec["name"], args, rec.get("session_id"))
         result = _tool_outcome_payload("invoked", data=raw_result, ok=True)
         rec["status"] = "invoked"
@@ -15078,7 +16700,7 @@ async def _decide_tool_locked(request: Request, payload: ToolDecision):
             request_id=payload.request_id,
         )
         rec["status"] = "error"
-        detail = str(e) or "Invalid signature"
+        detail = str(e).strip() or "Permission denied"
         error_result = _tool_outcome_payload("error", detail)
         try:
             await publish_console_event(
@@ -15120,7 +16742,7 @@ async def _decide_tool_locked(request: Request, payload: ToolDecision):
             message_id=rec.get("message_id"),
             request_id=payload.request_id,
         )
-        return {"status": "error", "result": error_result, "error": "Invalid signature"}
+        return {"status": "error", "result": error_result, "error": detail}
     except KeyError:
         tool_invocations_total.labels(rec["name"], "not_found").inc()
         _emit_tool_hook(
@@ -18142,6 +19764,7 @@ async def stream_session_delete(request: Request, session_id: str):
 
 
 class UserSettingsPayload(BaseModel):
+    recall_requires_approval: bool = False
     history: List[str] = []
     approval_level: str = "all"
     theme: str = "light"
@@ -18261,6 +19884,10 @@ async def get_user_settings(request: Request):
 @router.post("/user-settings", response_model=StatusResponse)
 async def update_user_settings(payload: UserSettingsPayload):
     data = payload.model_dump(exclude_unset=True)
+    if set(UserSettingsPayload.model_fields) <= data.keys():
+        # A client saving a full GET response does not select the global default.
+        if data["approval_level"] == user_settings.load_settings()["approval_level"]:
+            data.pop("approval_level")
     if "tool_policies" in data:
         data["tool_policies"] = normalize_tool_policies(data.get("tool_policies"))
     user_settings.save_settings(data)
@@ -18953,6 +20580,7 @@ async def knowledge_add(payload: KnowledgeAdd):
         meta.setdefault("type", meta.get("kind"))
         meta.setdefault("url", payload.url)
         meta.setdefault("source", payload.url)
+        meta.setdefault("origin", "download")
         doc_id = service.ingest_url(payload.url, meta)
     else:
         raise HTTPException(status_code=400, detail="path or url required")
@@ -19098,6 +20726,7 @@ async def knowledge_upload(file: UploadFile = UploadFileType(...)):
             data,
             filename=file.filename or "image",
             content_type=ctype,
+            origin="upload",
         )
 
     service = _get_rag_service()
@@ -19117,6 +20746,7 @@ async def knowledge_upload(file: UploadFile = UploadFileType(...)):
         metadata = {
             "kind": "document",
             "type": "document",
+            "origin": "upload",
             "source": relative_path or target.name,
             "relative_path": relative_path or target.name,
             "filename": target.name,
@@ -19159,19 +20789,24 @@ def _normalize_attachment_origin(value: Any, *, default: str = "upload") -> str:
     return normalize_asset_origin(str(value or ""), default=default)
 
 
-def _infer_attachment_origin(metadata: Dict[str, Any]) -> str:
+def _infer_attachment_origin(
+    metadata: Dict[str, Any], *, default: str = "upload"
+) -> str:
     if not isinstance(metadata, dict):
-        return "upload"
+        return default
+    if metadata.get("origin") == "download":
+        return "download"
     origin = _normalize_attachment_origin(metadata.get("origin"), default="")
     if origin:
         return origin
     rel_path = _coerce_relative_files_path(metadata.get("relative_path") or "")
     root = rel_path.split("/", 1)[0].lower() if rel_path else ""
-    if root == "captured":
-        return "captured"
-    if root == "screenshots":
-        return "screenshot"
-    return "upload"
+    return {
+        "uploads": "upload",
+        "captured": "captured",
+        "screenshots": "screenshot",
+        "downloaded": "download",
+    }.get(root, default)
 
 
 def _normalize_vision_workflow(value: Any, *, default: str = "auto") -> str:
@@ -19562,6 +21197,7 @@ def _caption_and_index_image_bytes(
     *,
     filename: str,
     content_type: str,
+    origin: str = "",
     url: str | None = None,
     content_hash: str | None = None,
     caption_override: str | None = None,
@@ -19604,6 +21240,7 @@ def _caption_and_index_image_bytes(
                 data,
                 filename=filename,
                 content_type=content_type,
+                origin=origin,
                 url=url,
                 content_hash=blob_hash,
                 caption_override=caption_override,
@@ -19673,6 +21310,7 @@ def _caption_and_index_image_bytes_locked(
     *,
     filename: str,
     content_type: str,
+    origin: str = "",
     url: str | None = None,
     content_hash: str | None = None,
     caption_override: str | None = None,
@@ -19703,6 +21341,10 @@ def _caption_and_index_image_bytes_locked(
 
     def _mark_indexing(current: Dict[str, Any]) -> Dict[str, Any]:
         existing_status = str(current.get("caption_status") or "").strip().lower()
+        if not current.get("origin"):
+            known_origin = _infer_attachment_origin(current, default=origin)
+            if known_origin:
+                current["origin"] = known_origin
         try:
             _sanitize_attachment_source_url(current.get("source_url"))
         except ValueError:
@@ -19860,6 +21502,7 @@ def _caption_and_index_image_bytes_locked(
         "url": attachment_url,
     }
     for key in (
+        "origin",
         "source_sync_namespace",
         "source_sync_label",
         "source_sync_original_relative_path",
@@ -23164,7 +24807,7 @@ async def update_settings(request: Request, settings: SettingsRequest):
         safe_set("VOICE_MODEL", settings.voice_model)
         cfg["voice_model"] = settings.voice_model
     if settings.stream_backend is not None:
-        backend_value = _normalize_stream_backend(settings.stream_backend)
+        backend_value = normalize_stream_backend(settings.stream_backend)
         safe_set("FLOAT_STREAM_BACKEND", backend_value)
         cfg["stream_backend"] = backend_value
     if settings.realtime_model is not None:
@@ -23576,9 +25219,7 @@ async def update_settings(request: Request, settings: SettingsRequest):
     # Persist updated config to app state and service
     request.app.state.config = cfg
     llm_service.config = cfg
-    global livekit_service
-    livekit_service = LiveKitService(cfg)
-    request.app.state.livekit_service = livekit_service
+    request.app.state.livekit_service = LiveSessionService(cfg)
     autonomy_service = getattr(request.app.state, "background_autonomy_service", None)
     if isinstance(autonomy_service, BackgroundAutonomyService):
         autonomy_service.update_config(cfg, reset_session=background_autonomy_changed)
@@ -24813,97 +26454,6 @@ async def run_reflection_tick(request: Request, payload: ReflectionTickRequest):
     return {"tick": tick}
 
 
-class TaskStep(BaseModel):
-    agent: str
-    args: Optional[list[Any]] = None
-    kwargs: Optional[Dict[str, Any]] = None
-
-
-class TaskPlan(BaseModel):
-    steps: list[TaskStep]
-    workflow: Optional[str] = None
-    handoff: Optional[HandoffArtifact] = None
-    provenance: Optional[AgentProvenance] = None
-
-
-def _task_plan_payload(plan: TaskPlan) -> list[dict[str, Any]]:
-    return [
-        {
-            "agent": step.agent,
-            "args": step.args or [],
-            "kwargs": step.kwargs or {},
-        }
-        for step in plan.steps
-    ]
-
-
-def _task_plan_console_context(steps: list[dict[str, Any]]) -> dict[str, str]:
-    context: dict[str, str] = {}
-    for step in steps:
-        kwargs = step.get("kwargs") if isinstance(step.get("kwargs"), dict) else {}
-        for key in ("session_id", "message_id", "chain_id"):
-            if context.get(key):
-                continue
-            value = kwargs.get(key)
-            if isinstance(value, str) and value.strip():
-                context[key] = value.strip()
-    return context
-
-
-def _task_plan_workflow_metadata(plan: TaskPlan) -> Dict[str, Any]:
-    workflow_name = resolve_workflow_name(plan.workflow or _default_workflow_name())
-    return build_workflow_metadata(resolve_workflow_profile(workflow_name))
-
-
-def _task_plan_handoff_payload(
-    plan: TaskPlan,
-    steps: list[dict[str, Any]],
-    context: dict[str, str],
-) -> Dict[str, Any]:
-    if plan.handoff is not None:
-        return plan.handoff.model_dump(exclude_none=True)
-    recent_turn_ids = [
-        value
-        for value in (context.get("message_id"), context.get("chain_id"))
-        if isinstance(value, str) and value.strip()
-    ]
-    return build_task_handoff(steps, recent_turn_ids=recent_turn_ids)
-
-
-def _task_plan_provenance_payload(
-    plan: TaskPlan,
-    context: dict[str, str],
-    *,
-    task_id: Optional[str] = None,
-) -> Dict[str, Any]:
-    if plan.provenance is not None:
-        payload = plan.provenance.model_dump(exclude_none=True)
-        if task_id:
-            payload["task_id"] = task_id
-        return payload
-    return build_agent_provenance(
-        kind="task_chain",
-        parent_session_id=context.get("session_id"),
-        parent_message_id=context.get("message_id"),
-        task_id=task_id,
-        label="Delegated task chain",
-    )
-
-
-def _task_chain_summary(steps: list[dict[str, Any]]) -> str:
-    names = [
-        str(step.get("agent") or "").strip()
-        for step in steps
-        if str(step.get("agent") or "").strip()
-    ]
-    if not names:
-        return "Queued task chain"
-    label = " -> ".join(names[:4])
-    if len(names) > 4:
-        label = f"{label} -> +{len(names) - 4} more"
-    return f"Queued {len(names)}-step task chain: {label}"
-
-
 def _task_console_status(state: str) -> str:
     normalized = str(state or "").strip().lower()
     if normalized in {"success", "complete", "completed"}:
@@ -25051,6 +26601,8 @@ async def post_revert_actions(request: Request, payload: ActionRevertRequest) ->
                 "then try the undo again."
             ),
         ) from exc
+    except MemoryWriteConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         detail = str(exc)
         status_code = 409 if "cannot revert" in detail.lower() else 400
@@ -25059,8 +26611,13 @@ async def post_revert_actions(request: Request, payload: ActionRevertRequest) ->
 
 
 @router.get("/agents/console")
-async def get_agent_console(request: Request) -> dict:
-    """Return a snapshot of the in-memory agent console state."""
+async def get_agent_console(request: Request, memory_review_only: bool = False) -> dict:
+    """Return the agent console snapshot, including the current local memory check."""
+    memory_job = None
+    if is_private_memory_request(request):
+        memory_job = await asyncio.to_thread(memory_console_record, request.app)
+    if memory_review_only:
+        return {"agents": [memory_job] if memory_job else []}
     state = _ensure_agent_console_state(request.app)
     resources = state.get("resources") if isinstance(state, dict) else {}
     agent_records: dict[str, dict[str, Any]] = {}
@@ -25159,6 +26716,8 @@ async def get_agent_console(request: Request) -> dict:
                 ),
             }
 
+    if memory_job:
+        agent_records[memory_job["id"]] = memory_job
     agents = sorted(
         agent_records.values(),
         key=lambda item: item.get("updated_at") or 0,
@@ -25171,14 +26730,10 @@ async def get_agent_console(request: Request) -> dict:
             actions = action_history.list_actions(limit=300)
         except Exception:
             logger.debug("Failed to load action history snapshot", exc_info=True)
-    sync_reviews = _sync_reviews_snapshot(pending_limit=6, recent_limit=6)
     return {
         "agents": agents,
         "actions": actions,
-        "sync_reviews": {
-            "pending": sync_reviews["pending"],
-            "recent": sync_reviews["recent"],
-        },
+        "sync_reviews": _sync_reviews_snapshot(),
     }
 
 
@@ -25402,60 +26957,10 @@ async def redirect_console_agent(
     return await _apply_agent_console_control(request, agent_id, "redirect", payload)
 
 
-def _celery_chain_task_ids(result: Any) -> list[str]:
-    """Collect the terminal and parent task ids from a Celery chain result."""
-
-    task_ids: list[str] = []
-    seen_objects: set[int] = set()
-    current = result
-    while current is not None and id(current) not in seen_objects:
-        seen_objects.add(id(current))
-        task_id = str(getattr(current, "id", "") or "").strip()
-        if task_id and task_id not in task_ids:
-            task_ids.append(task_id)
-        current = getattr(current, "parent", None)
-    return task_ids
-
-
-@router.post("/tasks/")
-async def start_task(request: Request, plan: TaskPlan):
-    """Start a multi-step task using ``MultiAgentEngine``."""
-    steps = _task_plan_payload(plan)
-    result = await asyncio.to_thread(engine.plan_and_execute, steps)
-    task_id = str(result.id)
-    task_ids = _celery_chain_task_ids(result) or [task_id]
-    context = _task_plan_console_context(steps)
-    workflow_meta = _task_plan_workflow_metadata(plan)
-    provenance = _task_plan_provenance_payload(plan, context, task_id=task_id)
-    provenance["task_ids"] = task_ids
-    handoff = _task_plan_handoff_payload(plan, steps, context)
-    controls = controls_for_status(
-        "queued",
-        allow_pause=False,
-        allow_redirect=False,
-        allow_stop=True,
-    )
-    await publish_console_event(
-        request.app,
-        {
-            "type": "task",
-            "id": task_id,
-            "task_id": task_id,
-            "status": "queued",
-            "agent_status": "queued",
-            "agent_id": f"task:{task_id}",
-            "agent_label": "Celery task chain",
-            "content": _task_chain_summary(steps),
-            "steps": [step.get("agent") for step in steps],
-            "workflow": workflow_meta,
-            "provenance": provenance,
-            "handoff": handoff,
-            "controls": controls,
-            **context,
-        },
-        default_agent=f"task:{task_id}",
-    )
-    return {"task_id": task_id}
+@router.post("/tasks/", status_code=410, deprecated=True)
+async def start_task():
+    """The retired chain accepted prototype steps that never performed real work."""
+    raise HTTPException(status_code=410, detail=TASK_CHAIN_RETIRED)
 
 
 @router.get("/tasks/{task_id}")
@@ -25463,10 +26968,11 @@ async def get_task_status(task_id: str, request: Request):
     """Return the status and result of a previously started task."""
 
     def _read_task_status() -> dict[str, Any]:
-        res: AsyncResult = engine.result(task_id)
+        res = celery_app.AsyncResult(task_id)
         payload: dict[str, Any] = {"state": res.state}
         if res.ready():
-            payload["result"] = res.result
+            result = res.result
+            payload["result"] = str(result) if isinstance(result, Exception) else result
         return payload
 
     data = await asyncio.to_thread(_read_task_status)
@@ -25525,128 +27031,3 @@ async def get_task_status(task_id: str, request: Request):
         default_agent=f"task:{task_id}",
     )
     return data
-
-
-class VoiceConnect(BaseModel):
-    identity: str
-    room: str = "float"
-    thinking: Optional[Union[bool, str, float]] = None
-    workflow: Optional[str] = None
-
-
-class VoiceTtsRequest(BaseModel):
-    text: str = Field(..., min_length=1)
-    model: Optional[str] = None
-    voice: Optional[str] = None
-    audio_format: Literal["mp3", "opus", "aac", "flac", "wav", "wave", "pcm"] = "wav"
-
-
-@router.post("/voice/tts")
-async def voice_tts(request: Request, payload: VoiceTtsRequest):
-    """Synthesize speech for the supplied text."""
-    cfg = request.app.state.config if request else app_config.load_config()
-    try:
-        result = await asyncio.to_thread(
-            tts_service.synthesize,
-            payload.text,
-            cfg,
-            model=payload.model,
-            voice=payload.voice,
-            audio_format=payload.audio_format or "wav",
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
-    audio_b64 = base64.b64encode(result.audio).decode("ascii")
-    return {
-        "audio_b64": audio_b64,
-        "content_type": result.content_type,
-        "provider": result.provider,
-        "model": result.model,
-        "voice": result.voice,
-        "sample_rate": result.sample_rate,
-    }
-
-
-@router.post("/voice/transcribe")
-async def voice_transcribe(
-    request: Request,
-    file: UploadFile = UploadFileType(...),
-    model: Optional[str] = Form(None),
-):
-    """Transcribe a short uploaded recording for the normal chat mic button."""
-    cfg = request.app.state.config if request else app_config.load_config()
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="No audio data was received.")
-    selected_model = (
-        str(model or cfg.get("stt_model") or "whisper-1").strip() or "whisper-1"
-    )
-    filename = str(file.filename or "recording.webm").strip() or "recording.webm"
-    content_type = str(file.content_type or "audio/webm").strip() or "audio/webm"
-    try:
-        result = await asyncio.to_thread(
-            stt_service.transcribe,
-            data,
-            cfg,
-            model=selected_model,
-            filename=filename,
-            content_type=content_type,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
-    return {"text": result.text, "model": result.model, "provider": result.provider}
-
-
-@router.post("/voice/connect")
-async def voice_connect(request: Request, payload: VoiceConnect):
-    """Return connection details for the configured streaming backend."""
-    svc: LiveKitService = request.app.state.livekit_service
-    reasoning = _reasoning_payload_for_model(
-        payload.thinking,
-        model=getattr(svc, "realtime_model", None),
-    )
-    if reasoning is None:
-        workflow = resolve_workflow_profile(payload.workflow)
-        workflow_thinking = str(workflow.get("thinking_default") or "auto").strip()
-        reasoning = _reasoning_payload_for_model(
-            None if workflow_thinking == "auto" else workflow_thinking,
-            model=getattr(svc, "realtime_model", None),
-        )
-    reasoning_effort = (
-        str(reasoning.get("effort") or "").strip()
-        if isinstance(reasoning, dict)
-        else None
-    )
-    try:
-        return svc.connect(
-            payload.identity,
-            payload.room,
-            reasoning_effort=reasoning_effort or None,
-        )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
-
-
-@router.post("/voice/stream")
-async def voice_stream(request: Request, file: UploadFile = UploadFileType(...)):
-    """Process an uploaded audio chunk via the async worker (LiveKit mode)."""
-    svc: LiveKitService = request.app.state.livekit_service
-    if getattr(svc, "is_api_mode", False):
-        raise HTTPException(
-            status_code=501,
-            detail="Realtime API handles streaming directly; voice uploads disabled in light mode",
-        )
-    if getattr(svc, "mode", "") != "livekit":
-        raise HTTPException(
-            status_code=501,
-            detail="Voice uploads are only implemented for LiveKit mode right now",
-        )
-    data = await file.read()
-    task = process_livekit_audio.delay(data)
-    return {"task_id": task.id}

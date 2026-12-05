@@ -16,6 +16,9 @@ from app import routes as routes_module
 from app import tools
 from app.config import DEFAULT_MODELS_DIR
 from app.mcp_loop import start_mcp_loop
+from app.memory_consolidation_job_routes import router as memory_check_router
+from app.memory_consolidation_job_routes import run_memory_checks
+from app.memory_version_routes import router as memory_version_router
 from app.services.rag_provider import update_cached_config
 from app.utils import metrics as metrics
 from app.utils import telemetry as telemetry
@@ -32,6 +35,8 @@ from app.utils.hardware import (
     pick_default_device,
     torch_cuda_diagnostics,
 )
+from app.utils.memory_store import MemoryWriteConflict
+from app.utils.memory_versions import HistoryKeyUnavailable
 from app.utils.network_policy import configured_cors_origins
 from app.utils.server_shutdown import shutdown_server_resources
 from fastapi import FastAPI, Request
@@ -78,6 +83,7 @@ async def lifespan(app: FastAPI):
     jobmon = asyncio.create_task(monitor_model_jobs(app))
     scheduled_tools = asyncio.create_task(scheduled_tool_runner(app))
     background_autonomy = asyncio.create_task(background_autonomy_runner(app))
+    memory_checks = asyncio.create_task(run_memory_checks(app))
     try:
         app.state.main_loop = asyncio.get_running_loop()
         action_history = getattr(app.state, "action_history_service", None)
@@ -118,11 +124,13 @@ async def lifespan(app: FastAPI):
         jobmon.cancel()
         scheduled_tools.cancel()
         background_autonomy.cancel()
+        memory_checks.cancel()
         await asyncio.gather(
             worker,
             jobmon,
             scheduled_tools,
             background_autonomy,
+            memory_checks,
             return_exceptions=True,
         )
         shutdown_summary = shutdown_server_resources(
@@ -316,8 +324,8 @@ try:
     rag_handler = services.RAGHandler(config)
     logger.info("RAGHandler initialized.")
 
-    livekit_service = services.LiveKitService(config)
-    logger.info("LiveKitService initialized.")
+    livekit_service = services.LiveSessionService(config)
+    logger.info("LiveSessionService initialized.")
 
     action_history_service = services.ActionHistoryService(config)
     logger.info("ActionHistoryService initialized.")
@@ -408,12 +416,20 @@ except Exception as e:
 app.include_router(live_router)
 app.include_router(routes.router)
 app.include_router(routes.router, prefix="/api")
+app.include_router(memory_check_router, prefix="/api")
+app.include_router(memory_version_router, prefix="/api")
 app.include_router(routes_tools.router)
 app.include_router(routes_tools.router, prefix="/api")
 logger.info("Registered %d routes", len(app.routes))
 
 
 # Exception Handlers
+@app.exception_handler(HistoryKeyUnavailable)
+@app.exception_handler(MemoryWriteConflict)
+async def memory_write_conflict(_request: Request, exc: MemoryWriteConflict):
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.exception(

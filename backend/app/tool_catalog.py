@@ -579,7 +579,9 @@ _BUILTIN_TOOL_CATALOG: Dict[str, Dict[str, Any]] = {
             "Reads text-only files from the configured data root and returns "
             "a windowed excerpt plus paging metadata. Paths are normalized "
             "before resolution so model-provided `data/...` prefixes do not "
-            "escape the sandbox."
+            "duplicate the data prefix. Use a file's returned `read_path` from "
+            "`list_dir`. Reopen recalled notes using `recall` and their `source_ref`; "
+            "a synced source label does not establish a local file path."
         ),
         runtime={"executor": "backend_python", "network": False, "filesystem": True},
         sandbox={"read_roots": ["data/"], "write_roots": []},
@@ -598,7 +600,8 @@ _BUILTIN_TOOL_CATALOG: Dict[str, Dict[str, Any]] = {
         cannot_access=["files outside `data/`, binary reads, or host shell commands"],
         limit_hints=[
             "Use `list_dir` first when you need to discover filenames.",
-            "Reads are windowed by `start_line`, `line_count`, and `max_chars`.",
+            "Use `recall` for memory keys and knowledge source references; do not guess a matching file path.",
+            "Follow `next_call` to continue reading; `start_column` preserves text within long lines.",
             "Text reads use UTF-8 with ignored decode errors.",
         ],
     ),
@@ -608,7 +611,10 @@ _BUILTIN_TOOL_CATALOG: Dict[str, Dict[str, Any]] = {
         description=(
             "Enumerates directories under `data/` or only under "
             "`data/workspace/` when `workspace_only=true`, returning structured "
-            "path, type, size, and modified-time metadata."
+            "path, read_path, type, size, and modified-time metadata. "
+            "`workspace` contains tool-written scratch notes; `files/workspace` "
+            "contains default document-ingest and named-workspace folders. "
+            "Use `path='.'` for the data root and returned `read_path` values for file reads."
         ),
         runtime={"executor": "backend_python", "network": False, "filesystem": True},
         sandbox={"read_roots": ["data/"], "write_roots": []},
@@ -624,6 +630,8 @@ _BUILTIN_TOOL_CATALOG: Dict[str, Dict[str, Any]] = {
         limit_hints=[
             "Hidden entries are omitted unless `include_hidden=true`.",
             "Results are capped at 200 entries per call.",
+            "Use `name_contains` with `recursive` to find a file by name; follow `next_call` to page through matching entries.",
+            "A recall source label may identify synced knowledge rather than a local file; reopen its source_ref with recall.",
         ],
     ),
     "write_file": _entry(
@@ -859,13 +867,21 @@ _BUILTIN_TOOL_CATALOG: Dict[str, Dict[str, Any]] = {
         can_access=["shared durable memory"],
         cannot_access=["per-conversation memory isolation"],
     ),
+    "save_voice_note": _entry(
+        category="memory",
+        summary="Record or revise Float's own short, first-person observations.",
+        description="Self notes follow the chat's tool approval setting. Each addition links to its originating turn.",
+        runtime={"executor": "backend_python", "network": False, "filesystem": True},
+        persistence={"writes_state": True, "stores_output": True},
+        safety={"risk_level": "medium", "default_approval": "confirm"},
+    ),
     "remember": _entry(
         category="memory",
-        summary="Store or update a durable memory entry.",
+        summary="Save source wording and optionally link supported graph claims.",
         description=(
-            "Writes canonical memory data with lifecycle metadata and optionally "
-            "mirrors safe content into vector retrieval so future hybrid recall "
-            "can find it."
+            "Keep a stable key for each source. Supply graph_nodes and graph_claims "
+            "when the wording supports a relationship. Both ordinary and linked "
+            "memories can be found through recall."
         ),
         runtime={"executor": "backend_python", "network": False, "filesystem": False},
         freshness={"type": "live_local_state"},
@@ -884,7 +900,8 @@ _BUILTIN_TOOL_CATALOG: Dict[str, Dict[str, Any]] = {
             "Requires an explicit local data-policy destination. "
             "Current mode filters lifecycle and present validity before limits; audit retains history. "
             "Exact predicate and role/node filtering with complete literal roles, "
-            "provenance and epistemic status. Complementary to semantic recall. "
+            "provenance and epistemic status. Use recall for everyday factual questions. "
+            "On the owner's device, supply memory_key from a recall hit to inspect its current source-linked claims. "
             "Retains contradictory values and distinguishes proposals from adoption metadata."
         ),
         runtime={"executor": "backend_python", "network": False, "filesystem": False},
@@ -916,11 +933,11 @@ _BUILTIN_TOOL_CATALOG: Dict[str, Dict[str, Any]] = {
     ),
     "graph.update": _entry(
         category="memory",
-        summary="Create or update durable graph nodes and claims.",
+        summary="Create graph relationships or link a claim to a saved memory.",
         description=(
-            "Writes explicit graph nodes and multi-role claims into Float's SQLite "
-            "graph store. Use this for manual graph editing, graph fixtures, and "
-            "tool-trace experiments that need exact node/edge payloads."
+            "Roles identify the entities in a relationship. To attach evidence from a saved "
+            "memory, set source_kind to memory and source_ref to that memory's exact key. "
+            "Review status and graph_update.errors for partially applied writes."
         ),
         runtime={"executor": "backend_python", "network": False, "filesystem": False},
         freshness={"type": "live_local_state"},
@@ -930,13 +947,30 @@ _BUILTIN_TOOL_CATALOG: Dict[str, Dict[str, Any]] = {
         cannot_access=["automatic graph extraction or renderer tuning"],
         limit_hints=["Writes are tracked by action history when it is enabled."],
     ),
+    "search_memory_history": _entry(
+        category="memory",
+        summary="Investigate saved wording and earlier reviewed facts on this device.",
+        description="Pass the source_ref from recall directly to inspect that memory's retained wording and reviewed predecessors. An optional text query matches a literal excerpt. Results include source_ref and the version or effective date.",
+        runtime={"executor": "backend_python", "network": False, "filesystem": False},
+        limits={
+            "max_results": 5,
+            "search_excerpt_chars": 600,
+            "max_excerpt_chars": 2400,
+        },
+        freshness={"type": "live_local_state"},
+        persistence={"writes_state": False},
+        safety={"risk_level": "medium", "default_approval": "confirm"},
+        can_access=["retained, eligible memory history in an owner-local chat"],
+        cannot_access=["deleted wording or external model destinations"],
+    ),
     "recall": _entry(
         category="memory",
-        summary="Recall by exact key or search shared memory and knowledge snippets.",
+        summary="Search remembered facts and documents using the user's full question.",
         description=(
-            "Exact lookup falls back to bounded hybrid recall across canonical "
-            "memory and vectorized knowledge snippets; optional CLIP image recall "
-            "can also return reusable image attachments."
+            "Pass the full question in query. Earlier wording or past status can be searched privately "
+            "in an owner-local chat. Hybrid search checks current memories, documents "
+            "and eligible linked claims. Ask to find a saved photo to retrieve image attachments. "
+            "For an exact source, use memory_key:<key> or knowledge_id:<id> in query."
         ),
         runtime={"executor": "backend_python", "network": False, "filesystem": False},
         limits={"default_top_k": 5, "max_top_k": 10, "default_image_top_k": 5},
@@ -947,7 +981,7 @@ _BUILTIN_TOOL_CATALOG: Dict[str, Dict[str, Any]] = {
             "shared memory, canonical knowledge snippets, and optional CLIP image recall"
         ],
         cannot_access=["secret exports for external use"],
-        limit_hints=["`top_k` and `image_top_k` are capped at 10."],
+        limit_hints=["Returns at most ten matches per index."],
     ),
 }
 

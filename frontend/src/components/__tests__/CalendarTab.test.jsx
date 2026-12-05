@@ -1,11 +1,106 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import "@testing-library/jest-dom";
 import { afterEach, vi } from "vitest";
 import axios from "axios";
 import CalendarTab from "../CalendarTab";
 import { GlobalContext } from "../../main";
+
+describe("CalendarTab navigation", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("moves the displayed week and its events together across New Year", async () => {
+    const get = vi.spyOn(axios, "get").mockResolvedValue({ data: { events: [], occurrences: [] } });
+    function CalendarWithState() {
+      const [state, setState] = React.useState({
+        calendarEvents: [],
+        selectedCalendarDate: new Date(2026, 11, 30, 12),
+        userTimezone: "UTC",
+      });
+      return (
+        <GlobalContext.Provider value={{ state, setState }}>
+          <CalendarTab />
+        </GlobalContext.Provider>
+      );
+    }
+    render(<MemoryRouter><CalendarWithState /></MemoryRouter>);
+    const weekHeading = (year, month, day) => new Date(year, month, day).toLocaleDateString(
+      undefined, { weekday: "short", month: "short", day: "numeric" },
+    );
+    const clickButton = (name) => act(async () => {
+      fireEvent.click(screen.getByRole("button", { name }));
+    });
+    await clickButton("week");
+    expect(await screen.findByRole("columnheader", { name: weekHeading(2026, 11, 27) })).toBeInTheDocument();
+    await clickButton("Next week");
+    expect(await screen.findByRole("columnheader", { name: weekHeading(2027, 0, 3) })).toBeInTheDocument();
+    expect(get).toHaveBeenCalledWith("/api/calendar/occurrences", {
+      params: expect.objectContaining({
+        range_start: Date.UTC(2027, 0, 3) / 1000,
+        range_end: Date.UTC(2027, 0, 9, 23, 59, 59) / 1000,
+      }),
+    });
+
+    await clickButton("Previous week");
+    expect(await screen.findByRole("columnheader", { name: weekHeading(2026, 11, 27) })).toBeInTheDocument();
+    await clickButton("month");
+    await clickButton("Next month");
+    expect(screen.getByText(new Date(2027, 0, 1).toLocaleString(undefined, {
+      month: "long", year: "numeric",
+    }))).toBeInTheDocument();
+  });
+});
+
+describe("CalendarTab imports", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    ["google", "Failed to import Google Calendar data"],
+    ["ics", "Failed to import .ics file"],
+  ])("reports a rejected %s import and refreshes after a successful retry", async (format, message) => {
+    const get = vi.spyOn(axios, "get").mockResolvedValue({ data: { events: [], occurrences: [] } });
+    const request = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(null, { status: 422 }))
+      .mockResolvedValueOnce(new Response(null, { status: 200 }));
+    const pasted = JSON.stringify({ items: [] });
+    vi.spyOn(window, "prompt").mockReturnValue(pasted);
+    const file = new File(["BEGIN:VCALENDAR\r\nEND:VCALENDAR"], "events.ics");
+    render(
+      <MemoryRouter>
+        <GlobalContext.Provider value={{ state: {}, setState: vi.fn() }}>
+          <CalendarTab />
+        </GlobalContext.Provider>
+      </MemoryRouter>,
+    );
+    const eventReads = () => get.mock.calls.filter(([url]) => url === "/api/calendar/events").length;
+    const submit = () => {
+      if (format === "google") {
+        fireEvent.click(screen.getByRole("button", { name: "Google Calendar" }));
+      } else {
+        fireEvent.change(screen.getByLabelText("Import an iCalendar file"), { target: { files: [file] } });
+      }
+    };
+    await waitFor(() => expect(eventReads()).toBe(1));
+    submit();
+    const error = await screen.findByRole("alert");
+    expect(error).toHaveTextContent(message);
+    expect(error).toHaveTextContent("422");
+    expect(eventReads()).toBe(1);
+    expect(request.mock.calls[0][0]).toBe(`/api/calendar/import/${format}`);
+    const { body, method } = request.mock.calls[0][1];
+    expect(method).toBe("POST");
+    if (format === "google") {
+      expect(body).toBe(pasted);
+    } else {
+      expect(body.get("file")).toBe(file);
+    }
+
+    submit();
+    await waitFor(() => expect(eventReads()).toBe(2));
+    expect(error).not.toBeInTheDocument();
+  });
+});
 
 describe("CalendarTab recurring jobs", () => {
   afterEach(() => {

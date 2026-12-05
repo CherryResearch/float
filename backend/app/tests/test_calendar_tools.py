@@ -119,6 +119,82 @@ def test_create_task_accepts_natural_language_with_grounded_time_and_user_timezo
     )
 
 
+@pytest.mark.parametrize(
+    ("start", "end", "event_zone", "start_hour", "end_hour"),
+    [
+        (
+            {"date": "2026-01-05", "time": "09:00"},
+            None,
+            "America/New_York",
+            14,
+            None,
+        ),
+        (
+            {"dateTime": "2026-01-05T09:00", "tz": "America/Vancouver"},
+            {"dateTime": "2026-01-05T19:00", "time_zone": "Europe/London"},
+            "America/Vancouver",
+            17,
+            19,
+        ),
+    ],
+)
+def test_create_task_resolves_structured_timezones(
+    start, end, event_zone, start_hour, end_hour, tmp_path, monkeypatch
+):
+    from app.tools import calendar
+    from app.utils import time_resolution
+
+    monkeypatch.setattr(calendar_store, "EVENTS_DIR", tmp_path)
+    monkeypatch.setattr(calendar, "ingest_calendar_event", lambda *_: None)
+    monkeypatch.setattr(time_resolution, "_default_timezone_name", lambda: "UTC")
+    monkeypatch.setattr(
+        time_resolution.user_settings,
+        "load_settings",
+        lambda: {"user_timezone": "America/New_York"},
+    )
+    args = {"title": "Meet", "start_time": start, "end_time": end}
+    signature = generate_signature("tester", "create_task", args)
+
+    event = calendar.create_task(user="tester", signature=signature, **args)["event"]
+
+    assert event["timezone"] == event_zone
+    assert (
+        event["start_time"]
+        == datetime(2026, 1, 5, start_hour, tzinfo=timezone.utc).timestamp()
+    )
+    if end_hour is not None:
+        assert (
+            event["end_time"]
+            == datetime(2026, 1, 5, end_hour, tzinfo=timezone.utc).timestamp()
+        )
+
+
+@pytest.mark.parametrize(
+    ("start_time", "utc_hour"),
+    [("tomorrow at noon", 16), ("next Monday at MIDNIGHT", 4)],
+)
+def test_create_task_resolves_named_clock_times(
+    start_time, utc_hour, tmp_path, monkeypatch
+):
+    from app.tools import calendar
+
+    monkeypatch.setattr(calendar_store, "EVENTS_DIR", tmp_path)
+    monkeypatch.setattr(calendar, "ingest_calendar_event", lambda *_: None)
+    args = {
+        "title": "Meet",
+        "start_time": start_time,
+        "grounded_at": datetime(2026, 3, 15, 14, tzinfo=timezone.utc).timestamp(),
+        "timezone": "America/New_York",
+    }
+    signature = generate_signature("tester", "create_task", args)
+    result = calendar.create_task(user="tester", signature=signature, **args)
+
+    assert (
+        result["event"]["start_time"]
+        == datetime(2026, 3, 16, utc_hour, tzinfo=timezone.utc).timestamp()
+    )
+
+
 def test_create_task_accepts_date_time_objects_and_duration_aliases(
     tmp_path, monkeypatch
 ):

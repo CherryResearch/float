@@ -1,5 +1,6 @@
 import importlib
 
+import pytest
 from fastapi.testclient import TestClient
 
 
@@ -715,8 +716,26 @@ def test_chat_continue_drops_tool_turn_residue_from_context_and_persistence(
     assert "The file says: hello." in rebuilt_text
 
 
+@pytest.mark.parametrize(
+    ("provider_error", "expected_message"),
+    [
+        (
+            "No model is loaded for lmstudio. Load one in the runtime panel.",
+            "No model is loaded for lmstudio. Load one in the runtime panel.",
+        ),
+        (
+            "lmstudio server is not running. Start it in the runtime panel.",
+            "lmstudio server is not running. Start it in the runtime panel.",
+        ),
+        (
+            "Adapter exception from https://private-endpoint.invalid/?token=test-value",
+            "Check the local server and selected model in the runtime panel.",
+        ),
+    ],
+    ids=["no-model", "server-offline", "unexpected-adapter-detail"],
+)
 def test_chat_continue_local_provider_resolution_error_updates_message(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, provider_error, expected_message
 ):
     monkeypatch.setenv("FLOAT_CONV_DIR", str(tmp_path))
     conv_store = importlib.import_module("app.utils.conversation_store")
@@ -738,9 +757,7 @@ def test_chat_continue_local_provider_resolution_error_updates_message(
     def fake_resolve(*, provider, requested_model, allow_auto_start=True):
         assert provider == "lmstudio"
         assert requested_model == "lmstudio"
-        raise RuntimeError(
-            "No model is loaded for lmstudio. Load one in the runtime panel."
-        )
+        raise RuntimeError(provider_error)
 
     monkeypatch.setattr(
         routes.provider_manager,
@@ -773,7 +790,7 @@ def test_chat_continue_local_provider_resolution_error_updates_message(
     )
 
     assert resp.status_code == 409
-    assert "No model is loaded for lmstudio" in resp.json()["detail"]
+    assert resp.json()["detail"] == expected_message
 
     messages = conv_store.load_conversation("sess")
     ai = next(m for m in messages if m.get("id") == "m1")
@@ -781,8 +798,11 @@ def test_chat_continue_local_provider_resolution_error_updates_message(
     assert metadata.get("status") == "error"
     assert metadata.get("status_code") == 409
     assert metadata.get("category") == "provider_resolution_error"
-    assert "No model is loaded for lmstudio" in (metadata.get("error") or "")
-    assert "No model is loaded for lmstudio" in (ai.get("text") or "")
+    assert metadata["error"] == ai["text"] == expected_message
+    assert metadata["tool_continued"] is True
+    assert metadata["tool_continuation_attempt"] == 1
+    assert metadata["tool_continue_request_ids"] == ["tool-provider-1"]
+    assert not metadata.get("tool_response_pending")
 
     registry = getattr(client.app.state, "pending_tools", {})
     assert registry["tool-provider-1"]["status"] == "invoked"

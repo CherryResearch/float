@@ -5,8 +5,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-THEMES_DIR = REPO_ROOT / "data" / "themes"
+from .deployment_status import resolve_data_root
 
 THEME_SLOT_KEYS = [
     "c1Light",
@@ -24,8 +23,9 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
 def themes_dir() -> Path:
-    THEMES_DIR.mkdir(parents=True, exist_ok=True)
-    return THEMES_DIR
+    path = resolve_data_root() / "themes"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def _slugify(value: str) -> str:

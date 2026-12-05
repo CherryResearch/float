@@ -111,6 +111,28 @@ def test_register_local_model_rejects_missing_path(tmp_path: Path, monkeypatch):
     assert "path does not exist" in str(register.json().get("detail", ""))
 
 
+def test_local_model_explicit_other_overrides_filename_inference(tmp_path, monkeypatch):
+    client = _make_client(tmp_path, monkeypatch)
+    model = tmp_path / "whisper-tool"
+    model.mkdir()
+    for alias, overrides, expected in (
+        ("first", {"model_type": "other"}, "other"),
+        ("second", {}, "stt"),
+    ):
+        response = client.post(
+            "/api/models/registered",
+            json={"alias": alias, "path": str(model), **overrides},
+        )
+        assert response.status_code == 200
+        assert response.json()["model"]["model_type"] == expected
+
+    entries = client.get("/api/models/registered").json()["models"]
+    assert {entry["alias"]: entry["model_type"] for entry in entries} == {
+        "first": "other",
+        "second": "stt",
+    }
+
+
 def test_register_huggingface_model_is_persisted_downloadable_and_resolvable(
     tmp_path: Path, monkeypatch
 ):
@@ -180,19 +202,23 @@ def test_register_huggingface_model_rejects_non_model_links(
     assert response.status_code == 400
 
 
-def test_register_huggingface_model_rejects_builtin_alias(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize(
+    ("repo_id", "alias"),
+    [("acme/example-model", "gpt-oss-20b"), ("acme/gpt-oss-20b", "!!!")],
+)
+def test_register_huggingface_model_rejects_builtin_alias(
+    tmp_path: Path, monkeypatch, repo_id, alias
+):
     client = _make_client(tmp_path, monkeypatch)
 
     response = client.post(
         "/api/models/registered/huggingface",
-        json={
-            "url": "acme/example-model",
-            "alias": "gpt-oss-20b",
-        },
+        json={"url": repo_id, "alias": alias},
     )
 
     assert response.status_code == 400
     assert "conflicts with a built-in model" in response.json()["detail"]
+    assert client.get("/api/models/registered").json()["models"] == []
 
 
 def test_delete_model_reports_runtime_lock_details(tmp_path: Path, monkeypatch):

@@ -2456,6 +2456,49 @@
   gap: 8px;
 }
 
+.memory-source-versions {
+  padding-inline-start: 1.5rem;
+}
+
+.memory-source-versions li {
+  padding-block: .65rem;
+}
+
+.memory-source-versions pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 16rem;
+  overflow: auto;
+}
+
+.memory-history-tools[open] {
+  flex: 1 1 100%;
+}
+.memory-history-tools > .ui-disclosure__body {
+  display: grid;
+  gap: var(--space-md);
+}
+.memory-history-tools .memory-history-matches {
+  max-height: min(16rem, 30dvh);
+  overflow-y: auto;
+}
+.memory-history-search form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+.memory-history-search .ui-field { flex: 1 1 15rem; }
+.memory-history-pages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+  margin-block: var(--space-sm);
+}
+.memory-history-matches p { margin: var(--space-xs) 0; }
+.memory-history-matches .memory-key-link { margin-inline-start: var(--space-sm); }
+.memory-history-matches li + li { border-top: 1px solid var(--color-border); }
+
 .memory-actions .memory-chip {
   margin-right: 0;
 }
@@ -2476,6 +2519,48 @@
 .memory-table-pane {
   min-width: 0;
   width: 100%;
+}
+
+.memory-mobile-sort { display: none; }
+
+.memory-key-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-primary);
+  font: inherit;
+  font-weight: 600;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: .15em;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+@media (max-width: 600px) {
+  .memory-mobile-sort { display: inline-flex; }
+  .memory-table { table-layout: fixed; }
+  .memory-table th:first-child { width: 32%; }
+  .memory-table th:last-child { width: 3.25rem; }
+  .memory-table :is(th, td):nth-child(2),
+  .memory-table :is(th, td):nth-child(3) { display: none; }
+  .memory-table :is(th, td) { padding: .35rem; }
+  .memory-table td.memory-value-cell {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .memory-table .memory-value-cell > span {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
+  }
+  .memory-table .memory-actions .memory-chip {
+    min-width: 0;
+    width: 100%;
+    margin: 0;
+    padding-inline: .25rem;
+  }
 }
 
 .memory-details-pane {
@@ -2993,6 +3078,7 @@
 
 .documents-toolbar-main {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   gap: 12px;
   min-width: 0;

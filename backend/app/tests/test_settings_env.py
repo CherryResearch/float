@@ -312,6 +312,35 @@ def test_local_live_settings_refresh_service(client, tmp_path):
     assert livekit_service.live_multimodal_model == "gemma-4-E4B-it"
 
 
+@pytest.mark.parametrize("backend", ["gpt-live", "other-provider"])
+def test_settings_preserve_the_explicit_live_protocol(
+    client, tmp_path, monkeypatch, backend
+):
+    from app import routes
+    from app.services.live import openai_live
+
+    monkeypatch.setattr(
+        routes.user_settings, "USER_SETTINGS_PATH", tmp_path / "settings.json"
+    )
+    monkeypatch.setattr(
+        openai_live.requests,
+        "post",
+        lambda *a, **kw: pytest.fail("Unexpected provider call"),
+    )
+    saved = client.post(
+        "/settings", json={"stream_backend": backend, "api_key": "example"}
+    )
+    assert saved.status_code == 200
+    assert saved.json()["settings"]["stream_backend"] == backend
+    response = client.post("/api/voice/connect", json={"identity": "user"})
+    if backend == "gpt-live":
+        assert response.status_code == 200
+        assert response.json()["protocol"] == "openai-live"
+    else:
+        assert response.status_code == 503
+        assert backend in response.json()["detail"]
+
+
 def test_voice_connect_forwards_chat_thinking_to_realtime_reasoning(
     client, monkeypatch
 ):
@@ -371,7 +400,7 @@ def test_voice_connect_uses_workflow_reasoning_when_thinking_is_auto(
 
 
 def test_voice_transcribe_uses_requested_stt_model(client, monkeypatch):
-    from app import routes
+    from app.routers import voice
     from app.services.stt_service import SttResult
 
     captured = {}
@@ -392,7 +421,7 @@ def test_voice_transcribe_uses_requested_stt_model(client, monkeypatch):
             captured["content_type"] = content_type
             return SttResult(text="hello", provider="openai", model="whisper-1")
 
-    monkeypatch.setattr(routes, "stt_service", DummySTTService())
+    monkeypatch.setattr(voice, "stt_service", DummySTTService())
 
     resp = client.post(
         "/voice/transcribe",

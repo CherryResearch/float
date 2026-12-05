@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional
+from urllib.parse import quote
 
 
 class _CalendarStub:
@@ -199,6 +200,37 @@ TOOL_CASES = [
         ),
     ),
 ]
+
+
+@pytest.mark.parametrize(
+    "format_template",
+    [
+        '<a class="result-link" href="{}">Example</a>',
+        '<div class="result"><a class="result__a" href="{}">Example</a></div>',
+        "1.[Example]({})",
+    ],
+    ids=["lite", "html", "markdown"],
+)
+def test_search_web_preserves_destination_urls(monkeypatch, format_template):
+    destination = "https://example.org/a%2Fb?q=red%26blue"
+    redirect = "//duckduckgo.com/l/?uddg=" + quote(destination, safe="")
+    direct = "https://example.org/l/?uddg=ordinary"
+    page = "\n".join(format_template.format(link) for link in (redirect, direct))
+    monkeypatch.setattr(
+        crawler.http_session,
+        "get",
+        lambda *args, **kwargs: SimpleNamespace(
+            text=page, raise_for_status=lambda: None
+        ),
+    )
+    args = {"query": "sample", "max_results": 5, "region": "us-en"}
+    result = crawler.search_web(
+        **args,
+        user="tester",
+        signature=generate_signature("tester", "search_web", args),
+    )
+
+    assert [entry["url"] for entry in result["results"]] == [destination, direct]
 
 
 @pytest.mark.parametrize("case", TOOL_CASES)

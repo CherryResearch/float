@@ -72,6 +72,11 @@ const customLogger = {
 };
 
 const attachProxyHandlers = (proxy) => {
+  proxy.on('proxyReq', (upstream, request) => {
+    // A shared frontend can serve another device. Attribute private-memory
+    // controls to the browser connection even when Vite runs on loopback.
+    upstream.setHeader('x-float-frontend-client', request.socket.remoteAddress || 'unknown');
+  });
   proxy.on('error', (err, req, res) => {
     if (!err || (err.code !== 'ECONNREFUSED' && err.code !== 'ECONNRESET')) {
       return;

@@ -544,6 +544,33 @@ describe("Settings tools browser", () => {
     expect(modelJobsPanelMock.unmounts).toBe(0);
   });
 
+  it("restores the saved recall checkbox and saves changes immediately", async () => {
+    let stored = true;
+    const fallback = axios.get.getMockImplementation();
+    axios.get.mockImplementation((url, ...args) => url === "/api/user-settings"
+      ? Promise.resolve({ data: { recall_requires_approval: stored } }) : fallback(url, ...args));
+    axios.post.mockImplementation(async (url, data) => {
+      if (url === "/api/user-settings" && Object.hasOwn(data, "recall_requires_approval")) {
+        stored = data.recall_requires_approval;
+      }
+      return { data: { status: "saved" } };
+    });
+    const first = renderWithState();
+    const readToggle = () => document.getElementById("settings-recall-approval");
+    await waitFor(() => expect(readToggle()).toBeChecked());
+    expect(readToggle()).toHaveAccessibleName("Require approval for recall");
+    fireEvent.click(readToggle());
+    await waitFor(() => expect(readToggle()).not.toBeChecked());
+    expect(axios.post).toHaveBeenCalledWith("/api/user-settings", { recall_requires_approval: false });
+    first.unmount();
+    renderWithState();
+    await waitFor(() => expect(readToggle()).toBeEnabled());
+    expect(readToggle()).not.toBeChecked();
+    fireEvent.click(readToggle());
+    await waitFor(() => expect(readToggle()).toBeChecked());
+    expect(axios.post).toHaveBeenCalledWith("/api/user-settings", { recall_requires_approval: true });
+  });
+
   it("names the review-all tool approval mode consistently", async () => {
     renderWithState();
 
@@ -1996,6 +2023,31 @@ describe("Settings tools browser", () => {
     );
   });
 
+  it("saves Threads scoring preferences without rewriting stored chat steering presets", async () => {
+    settingsResponse = {
+      ...settingsResponse,
+      sae_threads_signal_mode: "hybrid",
+      sae_steering_enabled: true,
+      sae_live_inspect_console: true,
+    };
+    renderWithState();
+    fireEvent.click(await screen.findByText("Threads signal settings"));
+    const mode = screen.getByLabelText("Threads signal path");
+    expect(mode).toHaveValue("hybrid");
+    expect(screen.queryByText("Enable SAE steering")).not.toBeInTheDocument();
+    expect(screen.queryByText("Live inspect in Agent Console")).not.toBeInTheDocument();
+    fireEvent.change(mode, { target: { value: "sae" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => {
+      const save = axios.post.mock.calls.find(([url, body]) =>
+        url === "/api/settings" && body?.sae_threads_signal_mode === "sae"
+      );
+      expect(save).toBeDefined();
+      expect(Object.keys(save[1]).some((key) => key.startsWith("sae_steering_"))).toBe(false);
+      expect(save[1]).not.toHaveProperty("sae_live_inspect_console");
+    });
+  });
+
   it("shows an embeddings runtime loading state while the local encoder is being loaded", async () => {
     let resolveLoad;
     axios.post.mockImplementation((url) => {
@@ -2107,6 +2159,13 @@ describe("Settings tools browser", () => {
     expect(block.querySelector('option[value="gpt-realtime-1.5"]')).not.toBeNull();
     expect(within(block).getByDisplayValue("cedar")).toBeInTheDocument();
     expect(within(block).queryByText("Live agent mode")).not.toBeInTheDocument();
+    fireEvent.change(within(block).getByLabelText("Voice provider"), { target: { value: "gpt-live" } });
+    expect(await within(block).findByDisplayValue("GPT-Live (gpt-live-1.1)")).toBeInTheDocument();
+    expect(within(block).getByText(/what tools are available/i)).toBeInTheDocument();
+    expect(within(block).queryByText("Realtime session URL")).not.toBeInTheDocument();
+    fireEvent.click(within(block).getByRole("button", { name: "Local" }));
+    expect(await within(block).findByDisplayValue("LiveKit room")).toBeInTheDocument();
+    expect(within(block).getByRole("option", { name: /Float local bridge/i })).toBeDisabled();
   });
 
   it("uses Knowledge Sync as the single sharing and sync entry point", async () => {

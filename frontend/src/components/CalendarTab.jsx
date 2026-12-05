@@ -81,6 +81,16 @@ const CalendarTab = ({ focusEventId = null }) => {
     return parsed;
   }, [state.selectedCalendarDate, now]);
 
+  const monthDates = useMemo(() => buildMonthGridDates(currentMonth), [currentMonth]);
+  const weekRange = useMemo(() => {
+    const start = new Date(selectedDate);
+    start.setDate(start.getDate() - start.getDay());
+    const end = new Date(start);
+    end.setDate(end.getDate() + 6);
+    return [start, end];
+  }, [selectedDate]);
+  const viewport = viewMode === "week" ? weekRange : monthDates;
+
   const setSelectedDate = useCallback(
     (date) => {
       const next = new Date(date);
@@ -145,7 +155,6 @@ const CalendarTab = ({ focusEventId = null }) => {
   const loadOccurrences = useCallback(async () => {
     const requestId = occurrenceRequestRef.current + 1;
     occurrenceRequestRef.current = requestId;
-    const viewport = buildMonthGridDates(currentMonth);
     const first =
       zonedInputToDate(`${civilDateKey(viewport[0])}T00:00:00`, displayTimezone) ||
       new Date(viewport[0]);
@@ -199,7 +208,7 @@ const CalendarTab = ({ focusEventId = null }) => {
       setOccurrencesReady(false);
       setOccurrenceError("Recurring occurrences are unavailable right now.");
     }
-  }, [currentMonth, displayTimezone, normalizeEvent]);
+  }, [viewport, displayTimezone, normalizeEvent]);
 
   useEffect(() => {
     loadEvents();
@@ -319,15 +328,15 @@ const CalendarTab = ({ focusEventId = null }) => {
     }
   }, [clearedEventsForSelectedDay.length]);
 
-  const prevMonth = () => {
+  const movePeriod = (direction) => {
+    if (viewMode === "week") {
+      const next = new Date(selectedDate);
+      next.setDate(next.getDate() + direction * 7);
+      setSelectedDate(next);
+      return;
+    }
     setCurrentMonth((prev) =>
-      startOfMonth(new Date(prev.getFullYear(), prev.getMonth() - 1, 1)),
-    );
-  };
-
-  const nextMonth = () => {
-    setCurrentMonth((prev) =>
-      startOfMonth(new Date(prev.getFullYear(), prev.getMonth() + 1, 1)),
+      new Date(prev.getFullYear(), prev.getMonth() + direction, 1),
     );
   };
 
@@ -336,22 +345,10 @@ const CalendarTab = ({ focusEventId = null }) => {
     setSelectedDate(today);
   };
 
-  const dates = useMemo(() => {
-    return buildMonthGridDates(currentMonth);
-  }, [currentMonth]);
-
   const isSameDay = (a, b) =>
     a.getFullYear() === b.getFullYear() &&
     a.getMonth() === b.getMonth() &&
     a.getDate() === b.getDate();
-
-  const weekLabel = () => {
-    const start = new Date(selectedDate);
-    start.setDate(selectedDate.getDate() - selectedDate.getDay());
-    const end = new Date(start);
-    end.setDate(start.getDate() + 6);
-    return `${start.toLocaleDateString()} - ${end.toLocaleDateString()}`;
-  };
 
   const handleRefresh = () => {
     loadEvents();
@@ -489,50 +486,52 @@ const CalendarTab = ({ focusEventId = null }) => {
     setFormOpen(false);
   };
 
-  const handleGoogleImport = useCallback(async () => {
-    const data = window.prompt("Paste Google Calendar API JSON");
-    if (!data) return;
+  const importEvents = async (format, sourceLabel, options) => {
+    setEventError("");
     try {
-      await fetch("/api/calendar/import/google", {
+      const response = await fetch(`/api/calendar/import/${format}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: data,
+        ...options,
       });
-      await loadEvents();
-      await loadOccurrences();
+      if (!response.ok) {
+        setEventError(`Failed to import ${sourceLabel} (HTTP ${response.status}).`);
+        return;
+      }
     } catch (err) {
       console.error(err);
-      setEventError("Failed to import Google Calendar data.");
+      setEventError(`Failed to import ${sourceLabel}.`);
+      return;
     }
-  }, [loadEvents, loadOccurrences]);
+    await loadEvents();
+    await loadOccurrences();
+  };
+
+  const handleGoogleImport = () => {
+    const data = window.prompt("Paste Google Calendar API JSON");
+    if (!data) return;
+    return importEvents("google", "Google Calendar data", {
+      headers: { "Content-Type": "application/json" },
+      body: data,
+    });
+  };
 
   const handleNewEvent = () => {
     setActiveEvent(null);
     setFormOpen(true);
   };
 
-  const handleICSUpload = useCallback(
-    async (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      const formData = new FormData();
-      formData.append("file", file);
-      try {
-        await fetch("/api/calendar/import/ics", {
-          method: "POST",
-          body: formData,
-        });
-        await loadEvents();
-        await loadOccurrences();
-      } catch (err) {
-        console.error(err);
-        setEventError("Failed to import .ics file.");
-      } finally {
-        e.target.value = "";
-      }
-    },
-    [loadEvents, loadOccurrences],
-  );
+  const handleICSUpload = async (e) => {
+    const input = e.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+    const formData = new FormData();
+    formData.append("file", file);
+    try {
+      await importEvents("ics", ".ics file", { body: formData });
+    } finally {
+      input.value = "";
+    }
+  };
 
   const renderEventRow = (evt) => {
     const eventId = String(evt?.source_event_id || evt?.id || "");
@@ -703,7 +702,7 @@ const CalendarTab = ({ focusEventId = null }) => {
       </div>
       <div className="calendar">
         <div className="calendar-header">
-          <button onClick={prevMonth} type="button" aria-label="Previous month">
+          <button onClick={() => movePeriod(-1)} type="button" aria-label={`Previous ${viewMode}`}>
             &lt;
           </button>
           <span>
@@ -712,9 +711,9 @@ const CalendarTab = ({ focusEventId = null }) => {
                   month: "long",
                   year: "numeric",
                 })
-              : weekLabel()}
+              : weekRange.map((date) => date.toLocaleDateString()).join(" - ")}
           </span>
-          <button onClick={nextMonth} type="button" aria-label="Next month">
+          <button onClick={() => movePeriod(1)} type="button" aria-label={`Next ${viewMode}`}>
             &gt;
           </button>
         </div>
@@ -753,7 +752,7 @@ const CalendarTab = ({ focusEventId = null }) => {
               </div>
             ) : (
               <div className="calendar-grid">
-                {dates.map((date) => {
+                {monthDates.map((date) => {
                   const classes = ["calendar-day"];
                   if (date.getMonth() !== currentMonth.getMonth()) {
                     classes.push("other-month");
@@ -832,7 +831,7 @@ const CalendarTab = ({ focusEventId = null }) => {
           </div>
         </div>
         {(eventError || occurrenceError) && (
-          <div className="calendar-error">{eventError || occurrenceError}</div>
+          <div className="calendar-error" role="alert">{eventError || occurrenceError}</div>
         )}
         {loading ? (
           <div style={{ padding: 12 }}>
@@ -911,7 +910,7 @@ const CalendarTab = ({ focusEventId = null }) => {
         <button type="button" onClick={handleGoogleImport}>
           Google Calendar
         </button>
-        <input type="file" accept=".ics" onChange={handleICSUpload} />
+        <input type="file" aria-label="Import an iCalendar file" accept=".ics" onChange={handleICSUpload} />
       </div>
     </div>
   );

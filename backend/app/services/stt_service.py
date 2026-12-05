@@ -104,6 +104,9 @@ def _load_pipeline(
         if "token" in kwargs:
             kwargs["use_auth_token"] = kwargs.pop("token")
         pipe = pipeline("automatic-speech-recognition", **kwargs)
+    # Transformers 5 also stores the loader's offline flag in ASR generation
+    # defaults. Whisper rejects it there, after the weights are already loaded.
+    getattr(pipe, "_forward_params", {}).pop("local_files_only", None)
     _PIPELINE_CACHE[model_id] = pipe
     return pipe
 

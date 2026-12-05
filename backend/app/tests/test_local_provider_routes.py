@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -45,6 +46,26 @@ def test_provider_status_endpoint(monkeypatch, client):
     runtime = response.json().get("runtime") or {}
     assert runtime.get("provider") == "lmstudio"
     assert runtime.get("model_loaded") is True
+
+
+@pytest.mark.parametrize("path", ["/llm/provider/stop", "/llm/unload-local"])
+def test_control_rejects_unknown_provider_before_dispatch(path, monkeypatch, client):
+    from app import routes
+
+    calls = []
+
+    def record_dispatch(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"ok": True}
+
+    monkeypatch.setattr(routes.provider_manager, "provider_stop", record_dispatch)
+    monkeypatch.setattr(routes.provider_manager, "provider_unload", record_dispatch)
+    monkeypatch.setattr(routes.llm_service, "unload_local_model", record_dispatch)
+    response = client.post(path, json={"provider": "olama"})
+
+    assert calls == []
+    assert response.status_code == 400
+    assert "ollama" in response.json()["detail"]
 
 
 def test_local_status_with_provider_marker_maps_runtime(monkeypatch, client):
@@ -344,6 +365,31 @@ def test_server_models_endpoint_polls_lmstudio_inventory(monkeypatch, client):
         "max_output_tokens": 65536,
     } in payload["model_details"]
     assert called_urls == ["http://127.0.0.1:1234/api/v0/models"]
+
+
+@pytest.mark.parametrize("payload", [{"data": []}, {"models": []}, []])
+def test_server_models_accepts_empty_inventory_at_selected_endpoint(
+    payload, monkeypatch, client
+):
+    from app.services import model_inventory_service
+
+    selected = "http://models.example.test/tenant/v1"
+    calls = []
+
+    def inventory(endpoint, **kwargs):
+        calls.append(endpoint)
+        body = payload if endpoint == f"{selected}/models" else ["unrelated-model"]
+        return SimpleNamespace(status_code=200, json=lambda: body)
+
+    monkeypatch.setattr(
+        model_inventory_service, "server_model_probe_request", inventory
+    )
+    response = client.get("/llm/server/models", params={"server_url": selected})
+
+    assert response.status_code == 200
+    assert response.json()["models"] == []
+    assert response.json()["reachable"] is True
+    assert calls == [f"{selected}/models"]
 
 
 def test_server_models_endpoint_uses_tinker_account_inventory(monkeypatch, client):

@@ -27,6 +27,7 @@ import {
   THEME_SLOT_KEYS,
 } from "../theme";
 import ModelJobsPanel from "./ModelJobsPanel";
+import SoulSettings from "./SoulSettings";
 import { ControlField, DisclosurePanel } from "./ui/UiControls";
 import { normalizeToolDisplayMode } from "../utils/toolDisplayModes";
 
@@ -306,6 +307,9 @@ const SETTINGS_SECTIONS = [
       "notifications",
       "push",
       "tool approval",
+      "recall approval",
+      "memory retrieval",
+      "rag approval",
       "tool review",
       "tool notifications",
       "tool display",
@@ -372,6 +376,7 @@ const SETTINGS_SECTIONS = [
       "conversation export",
       "system prompt",
       "custom instructions",
+      "self float personality voice soul.md self notes",
       "prompt",
       "default channels",
       "tool export",
@@ -1415,12 +1420,6 @@ const Settings = () => {
     sae_threads_signal_blend: 0.7,
     sae_model_combo: "openai/gpt-oss-20b :: future SAE pack",
     sae_embeddings_fallback: true,
-    sae_steering_enabled: false,
-    sae_steering_layer: 12,
-    sae_steering_features: "123:+0.8,91:-0.4",
-    sae_steering_token_positions: "last",
-    sae_steering_dry_run: true,
-    sae_live_inspect_console: false,
     background_autonomy_enabled: false,
     background_autonomy_sandbox_processes: true,
     background_autonomy_mode: "overnight",
@@ -1466,6 +1465,9 @@ const Settings = () => {
 
   const [notifyMinutes, setNotifyMinutes] = useState(5);
   const [toolResolutionNotifications, setToolResolutionNotifications] = useState(true);
+  const [recallApproval, setRecallApproval] = useState(null);
+  const [recallApprovalSaving, setRecallApprovalSaving] = useState(false);
+  const [recallApprovalMessage, setRecallApprovalMessage] = useState("");
   const [actionHistoryRetentionDays, setActionHistoryRetentionDays] = useState(7);
   const [actionHistorySaving, setActionHistorySaving] = useState(false);
   const [actionHistoryMessage, setActionHistoryMessage] = useState("");
@@ -2449,9 +2451,8 @@ const Settings = () => {
   const normalizedStreamBackend = String(settings.stream_backend || "api")
     .trim()
     .toLowerCase();
-  const liveStreamingLaneKey = normalizedStreamBackend === "api" ? "api" : "local";
-  const localLiveTransportValue =
-    normalizedStreamBackend === "livekit" ? "livekit" : "local";
+  const gptLiveSelected = normalizedStreamBackend === "gpt-live";
+  const liveStreamingLaneKey = normalizedStreamBackend === "api" || gptLiveSelected ? "api" : "local";
   const liveStreamingCapabilityField =
     liveStreamingLaneKey === "api" ? "realtime_model" : "live_agent_model";
   const liveStreamingCapabilityValue =
@@ -3024,32 +3025,6 @@ const Settings = () => {
             typeof data.sae_embeddings_fallback === "boolean"
               ? data.sae_embeddings_fallback
               : true,
-          sae_steering_enabled:
-            typeof data.sae_steering_enabled === "boolean"
-              ? data.sae_steering_enabled
-              : false,
-          sae_steering_layer:
-            typeof data.sae_steering_layer === "number" &&
-            Number.isFinite(data.sae_steering_layer)
-              ? data.sae_steering_layer
-              : 12,
-          sae_steering_features:
-            typeof data.sae_steering_features === "string"
-              ? data.sae_steering_features
-              : "123:+0.8,91:-0.4",
-          sae_steering_token_positions:
-            typeof data.sae_steering_token_positions === "string" &&
-            data.sae_steering_token_positions.trim()
-              ? data.sae_steering_token_positions.trim()
-              : "last",
-          sae_steering_dry_run:
-            typeof data.sae_steering_dry_run === "boolean"
-              ? data.sae_steering_dry_run
-              : true,
-          sae_live_inspect_console:
-            typeof data.sae_live_inspect_console === "boolean"
-              ? data.sae_live_inspect_console
-              : false,
           background_autonomy_enabled:
             typeof data.background_autonomy_enabled === "boolean"
               ? data.background_autonomy_enabled
@@ -4821,6 +4796,7 @@ const Settings = () => {
         if (typeof s.calendar_notify_minutes === "number")
 
           setNotifyMinutes(s.calendar_notify_minutes);
+        setRecallApproval(s.recall_requires_approval === true);
         if (typeof s.tool_resolution_notifications === "boolean") {
           setToolResolutionNotifications(s.tool_resolution_notifications);
         }
@@ -4876,8 +4852,7 @@ const Settings = () => {
           typeof s.system_prompt_custom === "string" ? s.system_prompt_custom : "",
         );
       })
-
-      .catch(() => {});
+      .catch(() => setRecallApprovalMessage("Could not load recall approval."));
 
   }, []);
 
@@ -5173,10 +5148,6 @@ const Settings = () => {
       bc.close();
     } catch {}
   };
-
-
-
-  // Model downloads have been moved to the Models pane (ModelManager).
 
 
 
@@ -5710,7 +5681,7 @@ const Settings = () => {
 
     voice_model: "Voice preset for TTS (OpenAI, Kitten, Kokoro).",
     stream_backend:
-      "Primary live streaming lane. API uses OpenAI Realtime; Local groups the Float bridge and legacy LiveKit transports.",
+      "Choose the voice protocol used for the next Live session.",
     realtime_model: "OpenAI Realtime model used for live streaming sessions.",
     realtime_voice: "Voice used by OpenAI Realtime during live streaming sessions.",
     live_agent_mode:
@@ -6398,16 +6369,6 @@ const Settings = () => {
         typeof s.sae_embeddings_fallback === "boolean"
           ? s.sae_embeddings_fallback
           : true,
-      sae_steering_enabled: !!s.sae_steering_enabled,
-      sae_steering_layer:
-        typeof s.sae_steering_layer === "number" ? s.sae_steering_layer : 12,
-      sae_steering_features: s.sae_steering_features || "",
-      sae_steering_token_positions: s.sae_steering_token_positions || "last",
-      sae_steering_dry_run:
-        typeof s.sae_steering_dry_run === "boolean"
-          ? s.sae_steering_dry_run
-          : true,
-      sae_live_inspect_console: !!s.sae_live_inspect_console,
       background_autonomy_enabled: !!s.background_autonomy_enabled,
       background_autonomy_sandbox_processes:
         s.background_autonomy_sandbox_processes !== false,
@@ -7060,12 +7021,6 @@ const Settings = () => {
       sae_threads_signal_blend: settings.sae_threads_signal_blend,
       sae_model_combo: settings.sae_model_combo,
       sae_embeddings_fallback: !!settings.sae_embeddings_fallback,
-      sae_steering_enabled: !!settings.sae_steering_enabled,
-      sae_steering_layer: settings.sae_steering_layer,
-      sae_steering_features: settings.sae_steering_features,
-      sae_steering_token_positions: settings.sae_steering_token_positions,
-      sae_steering_dry_run: !!settings.sae_steering_dry_run,
-      sae_live_inspect_console: !!settings.sae_live_inspect_console,
       background_autonomy_enabled: !!settings.background_autonomy_enabled,
       background_autonomy_mode: normalizeBackgroundAutonomyMode(
         settings.background_autonomy_mode,
@@ -7225,6 +7180,8 @@ const Settings = () => {
           ),
 
           serverUrl: settings.server_url,
+          serverPresetId: settings.server_preset_id || "",
+          serverPresets: normalizeServerPresets(settings.server_presets),
 
           sttModel: settings.stt_model,
 
@@ -7338,6 +7295,21 @@ const Settings = () => {
       setSystemPromptMessage("Failed to save system prompt customization.");
     } finally {
       setSystemPromptSaving(false);
+    }
+  };
+
+  const handleRecallApprovalChange = async (event) => {
+    const checked = event.target.checked;
+    setRecallApprovalSaving(true);
+    setRecallApprovalMessage("");
+    try {
+      await axios.post("/api/user-settings", { recall_requires_approval: checked });
+      setRecallApproval(checked);
+      setRecallApprovalMessage("Recall approval saved.");
+    } catch {
+      setRecallApprovalMessage("Could not save recall approval.");
+    } finally {
+      setRecallApprovalSaving(false);
     }
   };
 
@@ -9067,7 +9039,7 @@ const Settings = () => {
                   <h3>Live streaming</h3>
                   <SettingsInfoTip
                     label="About live streaming"
-                    text="The API lane uses OpenAI Realtime. The local lane defaults to the configured Gemma 4 response and multimodal models. Transport, response, and visual models remain separate."
+                    text="The API lane offers OpenAI Realtime and GPT-Live. Use a LiveKit room to speak with an external room agent."
                   />
                 </div>
                 <div className="settings-model-heading-meta">
@@ -9078,11 +9050,11 @@ const Settings = () => {
                     (nextLaneKey) => {
                       commitSettingValue(
                         "stream_backend",
-                        nextLaneKey === "api" ? "api" : "local",
+                        nextLaneKey === "api" ? "api" : "livekit",
                       );
                     },
                   )}
-                  {renderCapabilityStrip(
+                  {!gptLiveSelected && renderCapabilityStrip(
                     liveStreamingCapabilityField,
                     liveStreamingCapabilityValue,
                   )}
@@ -9090,6 +9062,15 @@ const Settings = () => {
               </div>
               {liveStreamingLaneKey === "api" ? (
                 <>
+                  <label htmlFor="settings-live-api-protocol">Voice provider</label>
+                  <select id="settings-live-api-protocol" name="stream_backend"
+                    value={normalizedStreamBackend} onChange={handleChange}>
+                    <option value="api">OpenAI Realtime</option>
+                    <option value="gpt-live">GPT-Live (gpt-live-1.1)</option>
+                  </select>
+                  {gptLiveSelected ? (
+                    <p className="status-note form-note">GPT-Live streams speech and captions. Ask “What tools are available?” to look up Float tools. Use text chat to run them or send images.</p>
+                  ) : <>
                   <label title={fieldTooltips.realtime_model}>
                     Realtime model
                   </label>
@@ -9163,6 +9144,7 @@ const Settings = () => {
                     label="Realtime connection details"
                     text="The backend mints a short-lived client secret and the browser connects over WebRTC. Realtime may inherit a compatible API transcription model; normal chat microphone recordings still use the speech model after recording stops."
                   />
+                  </>}
                 </>
               ) : (
                 <>
@@ -9171,11 +9153,14 @@ const Settings = () => {
                   </label>
                   <select
                     name="stream_backend"
-                    value={localLiveTransportValue}
+                    value={normalizedStreamBackend}
                     onChange={handleChange}
                     title={fieldTooltips.stream_backend}
                   >
-                    <option value="local">Float local bridge</option>
+                    {!["local", "livekit"].includes(normalizedStreamBackend) && (
+                      <option value={normalizedStreamBackend} disabled>{normalizedStreamBackend} (unavailable)</option>
+                    )}
+                    <option value="local" disabled>Float local bridge (unavailable)</option>
                     <option value="livekit">LiveKit room</option>
                   </select>
 
@@ -9237,13 +9222,11 @@ const Settings = () => {
 
                   <SettingsInfoTip
                     label="Local live connection details"
-                    text="The agent model generates responses; the multimodal model handles camera or screen context when needed. Float local bridge is the default persistent transport, while LiveKit remains available for an intentional legacy room server."
+                    text="LiveKit requires a configured room server and a running agent, such as a Pipecat worker. For local speech and text without a room, select a local STT model, record a Chat message, and play the reply using local TTS."
                   />
-                  {settings.stream_backend === "livekit" && (
+                  {settings.stream_backend === "local" && (
                     <p className="status-note form-note">
-                      LiveKit is currently selected inside the Local lane. The
-                      live agent and multimodal model fields still describe the
-                      non-Realtime runtime returned in session metadata.
+                      The local duplex bridge is unavailable. Use recorded messages in Chat or choose a configured LiveKit room.
                     </p>
                   )}
                 </>
@@ -9675,19 +9658,20 @@ const Settings = () => {
               />
 
               <details className="advanced-block mt-sm">
-            <summary>Experimental SAE steering (stub)</summary>
+            <summary>Threads signal settings</summary>
             <div className="advanced-grid">
-              <label title="Planned retrieval/clustering path for threads when SAE hooks are available.">
+              <label htmlFor="threads-signal-mode" title="Choose how Float scores manual thread-label assignments.">
                 Threads signal path
               </label>
               <select
+                id="threads-signal-mode"
                 name="sae_threads_signal_mode"
                 value={settings.sae_threads_signal_mode || "hybrid"}
                 onChange={handleChange}
               >
-                <option value="embeddings">embeddings only (current stable)</option>
-                <option value="hybrid">hybrid: SAE core + embeddings fallback</option>
-                <option value="sae">SAE only</option>
+                <option value="embeddings">Embeddings only</option>
+                <option value="hybrid">Hybrid embeddings and sparse proxy</option>
+                <option value="sae">Sparse proxy only</option>
               </select>
 
               <label title="Hybrid blend factor for manual thread-label assignment scoring. 0 = embeddings only, 1 = SAE proxy only.">
@@ -9729,72 +9713,7 @@ const Settings = () => {
                 onChange={handleChange}
               />
 
-              <label title="Enable global SAE steering defaults (metadata/stub until live hooks are enabled).">
-                Enable SAE steering
-              </label>
-              <input
-                name="sae_steering_enabled"
-                type="checkbox"
-                checked={!!settings.sae_steering_enabled}
-                onChange={handleChange}
-              />
-
-              <label title="Default steering layer index for runtime hook paths.">
-                SAE steering layer
-              </label>
-              <input
-                name="sae_steering_layer"
-                type="number"
-                min="0"
-                step="1"
-                value={settings.sae_steering_layer ?? 12}
-                onChange={handleChange}
-              />
-
-              <label title="Default token positions for steering (e.g. all, last, or indexes).">
-                SAE steering token positions
-              </label>
-              <input
-                name="sae_steering_token_positions"
-                value={settings.sae_steering_token_positions || "last"}
-                onChange={handleChange}
-                placeholder="last"
-              />
-
-              <label title="Feature steering map in feature_id:alpha format.">
-                SAE steering features
-              </label>
-              <input
-                name="sae_steering_features"
-                value={settings.sae_steering_features || ""}
-                onChange={handleChange}
-                placeholder="123:+0.8,91:-0.4"
-              />
-
-              <label title="Record intended steering without applying hidden-state interventions.">
-                SAE steering dry-run
-              </label>
-              <input
-                name="sae_steering_dry_run"
-                type="checkbox"
-                checked={!!settings.sae_steering_dry_run}
-                onChange={handleChange}
-              />
-
-              <label title="Stub toggle for future Agent Console live SAE inspection stream.">
-                Live inspect in Agent Console
-              </label>
-              <input
-                name="sae_live_inspect_console"
-                type="checkbox"
-                checked={!!settings.sae_live_inspect_console}
-                onChange={handleChange}
-              />
             </div>
-            <p className="status-note">
-              These controls are scaffolding defaults. They are persisted now, while live SAE
-              intervention remains runtime-dependent.
-            </p>
           </details>
             </div>
           </div>
@@ -10232,6 +10151,23 @@ const Settings = () => {
                   </p>
                 </div>
               </div>
+
+          <label className="settings-toggle-row">
+            <input
+              type="checkbox"
+              id="settings-recall-approval"
+              checked={recallApproval === true}
+              disabled={recallApproval === null || recallApprovalSaving}
+              onChange={handleRecallApprovalChange}
+              aria-describedby="settings-recall-approval-help"
+            />
+            Require approval for recall
+          </label>
+          <p id="settings-recall-approval-help" className="status-note">
+            Ask before a tool reads saved context or a message includes retrieved memories.
+            A saved Review all preference also applies to tool calls.
+          </p>
+          {recallApprovalMessage && <p className="status-note" role="status">{recallApprovalMessage}</p>}
 
           <div className="settings-section">
 
@@ -10802,7 +10738,7 @@ const Settings = () => {
                             ))}
                           </select>
                         </label>
-                        <label htmlFor={approvalSelectId}>
+                        {!["recall", "search_memory_history"].includes(entry.id) && <label htmlFor={approvalSelectId}>
                           <span className="tool-browser-label">Approval requirement</span>
                           <select
                             id={approvalSelectId}
@@ -10819,7 +10755,7 @@ const Settings = () => {
                               </option>
                             ))}
                           </select>
-                        </label>
+                        </label>}
                         <div className="tool-browser-policy-state">
                           <span className="tool-browser-chip">
                             Chat {policy.workflows.text ? "on" : "off"}
@@ -11508,6 +11444,8 @@ const Settings = () => {
             </div>
             {exportMessage && <p className="status-note">{exportMessage}</p>}
           </div>
+
+          <SoulSettings />
 
           <div className="settings-section">
             <h3>System prompt</h3>

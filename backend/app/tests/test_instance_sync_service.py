@@ -51,8 +51,6 @@ def _configure_paths(tmp_path, monkeypatch):
     calendar_dir.mkdir(parents=True, exist_ok=True)
     blobs_dir = tmp_path / "blobs"
     blobs_dir.mkdir(parents=True, exist_ok=True)
-    themes_dir = tmp_path / "themes"
-    themes_dir.mkdir(parents=True, exist_ok=True)
     files_dir = tmp_path / "data" / "files"
     files_dir.mkdir(parents=True, exist_ok=True)
     for dirname in ("uploads", "captured", "screenshots", "downloaded", "workspace"):
@@ -65,7 +63,6 @@ def _configure_paths(tmp_path, monkeypatch):
         "USER_SETTINGS_PATH",
         tmp_path / "user_settings.json",
     )
-    monkeypatch.setattr(modules["theme_store"], "THEMES_DIR", themes_dir)
     monkeypatch.setattr(modules["blob_store"], "BLOBS_DIR", blobs_dir)
     monkeypatch.setattr(modules["sync_module"], "BLOBS_DIR", blobs_dir)
     monkeypatch.setattr(

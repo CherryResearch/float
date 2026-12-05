@@ -353,9 +353,10 @@ export const apiWrapper = new Proxy(
           if (cancelled) {
             return { cancelled: true };
           }
-          console.error(`API Error (${endpoint}):`, err);
           const status = err?.response?.status;
           const payload = err?.response?.data;
+          const recallPreview = endpoint === "chat" && status === 409 && payload?.detail?.code === "recall_review_required";
+          if (!recallPreview) console.error(`API Error (${endpoint}):`, err);
           const detail =
             payload?.detail ||
             payload?.message ||

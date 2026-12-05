@@ -18,6 +18,28 @@ const normalizeArrayInput = (raw) => {
     .filter(Boolean);
 };
 
+function StringListInput({ value, onChange, disabled }) {
+  const [draft, setDraft] = useState(null);
+  const formatted = normalizeArrayInput(value).join("\n");
+
+  return (
+    <textarea
+      rows={3}
+      value={draft?.formatted === formatted ? draft.text : formatted}
+      onChange={(event) => {
+        const text = event.target.value;
+        const items = normalizeArrayInput(text);
+        // Keep the separator visible while the user starts the next item.
+        setDraft({ text, formatted: items.join("\n") });
+        onChange(items);
+      }}
+      onBlur={() => setDraft(null)}
+      placeholder="One per line (or comma-separated)"
+      disabled={disabled}
+    />
+  );
+}
+
 export const schemaTypeOptions = (rawType) => {
   const values = Array.isArray(rawType) ? rawType : [rawType];
   return values
@@ -214,13 +236,10 @@ const ToolArgsForm = ({ schema, ui = {}, value, onChange, disabled = false }) =>
           }
 
           if (type === "array" && propSchema?.items?.type === "string") {
-            const normalized = normalizeArrayInput(current);
             return (
-              <textarea
-                rows={3}
-                value={normalized.join("\n")}
-                onChange={(event) => updateField(key, normalizeArrayInput(event.target.value))}
-                placeholder="One per line (or comma-separated)"
+              <StringListInput
+                value={current}
+                onChange={(items) => updateField(key, items)}
                 disabled={disabled}
               />
             );

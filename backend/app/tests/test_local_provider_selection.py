@@ -42,3 +42,8 @@ def test_provider_model_action_and_runtime_mapping_keep_marker_semantics():
     assert runtime["model"] == "lmstudio"
     assert runtime["loaded"] is True
     assert runtime["effective_model_id"] == "gemma-4"
+
+
+def test_runtime_uses_model_provider_marker_without_a_provider_setting():
+    assert effective_provider_for_runtime({"transformer_model": "ollama"}) == "ollama"
+    assert effective_provider_for_runtime({}) == "lmstudio"

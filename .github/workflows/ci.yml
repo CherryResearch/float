@@ -44,3 +44,5 @@ jobs:
         run: npm run frontend:test
       - name: Build frontend
         run: npm run frontend:build
+      - name: Check top bar layout in Chromium
+        run: node scripts/check_topbar_layout.mjs

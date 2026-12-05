@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 
+import pytest
 from app.services.calendar_import import parse_google_calendar, parse_ics
 
 
@@ -39,6 +40,89 @@ def test_parse_google_calendar():
     assert "not applied" in event.recurrence_import_warning
 
 
+def test_google_import_resolves_each_local_time_in_its_own_zone():
+    data = {
+        "timeZone": "Europe/London",
+        "items": [
+            {
+                "start": {
+                    "dateTime": "2024-01-01T09:00:00",
+                    "timeZone": "America/Vancouver",
+                },
+                "end": {
+                    "dateTime": "2024-01-01T14:00:00",
+                    "timeZone": "America/Toronto",
+                },
+            }
+        ],
+    }
+
+    (event,) = parse_google_calendar(data)
+
+    assert event.timezone == "America/Vancouver"
+    assert event.start_time == datetime(2024, 1, 1, 17, tzinfo=timezone.utc).timestamp()
+    assert event.end_time == datetime(2024, 1, 1, 19, tzinfo=timezone.utc).timestamp()
+
+
+def test_google_import_uses_calendar_zone_for_all_day_event_across_dst():
+    data = {
+        "timeZone": "America/Vancouver",
+        "items": [{"start": {"date": "2024-03-10"}, "end": {"date": "2024-03-11"}}],
+    }
+
+    (event,) = parse_google_calendar(data)
+
+    assert event.timezone == "America/Vancouver"
+    assert event.start_time == datetime(2024, 3, 10, 8, tzinfo=timezone.utc).timestamp()
+    assert event.end_time == datetime(2024, 3, 11, 7, tzinfo=timezone.utc).timestamp()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"endTimeUnspecified": True, "end": {"dateTime": "2024-05-01T14:00:00Z"}},
+    ],
+)
+def test_google_import_preserves_unspecified_end(fields):
+    data = {"items": [{"start": {"dateTime": "2024-05-01T13:00:00Z"}, **fields}]}
+
+    (event,) = parse_google_calendar(data)
+
+    assert event.end_time is None
+
+
+def test_google_import_falls_back_for_invalid_calendar_and_secondary_zones():
+    data = {
+        "timeZone": "Unknown/Calendar",
+        "items": [
+            {
+                "start": {
+                    "dateTime": "2024-01-01T09:00:00",
+                    "timeZone": " America/Vancouver ",
+                },
+                "end": {
+                    "dateTime": "2024-01-01T10:00:00",
+                    "timeZone": "Unknown/End",
+                },
+            },
+            {"start": {"dateTime": "2024-01-01T09:00:00"}},
+        ],
+    }
+
+    local_event, utc_event = parse_google_calendar(data)
+
+    assert local_event.timezone == "America/Vancouver"
+    assert (
+        local_event.end_time
+        == datetime(2024, 1, 1, 18, tzinfo=timezone.utc).timestamp()
+    )
+    assert utc_event.timezone == "UTC"
+    assert (
+        utc_event.start_time == datetime(2024, 1, 1, 9, tzinfo=timezone.utc).timestamp()
+    )
+
+
 def test_parse_ics():
     ics = """BEGIN:VCALENDAR
 BEGIN:VEVENT
@@ -63,6 +147,53 @@ END:VCALENDAR"""
     assert event.description == "Continuous review"
     assert event.recurrence_exceptions == ["EXDATE:20240101T090200Z"]
     assert "not applied" in event.recurrence_import_warning
+
+
+@pytest.mark.parametrize(
+    ("start", "duration", "expected_end"),
+    [
+        (
+            "DTSTART:20240501T233000Z",
+            "PT90M",
+            datetime(2024, 5, 2, 1, tzinfo=timezone.utc),
+        ),
+        (
+            "DTSTART;VALUE=DATE:20240501",
+            "P2D",
+            datetime(2024, 5, 3, tzinfo=timezone.utc),
+        ),
+        (
+            "DTSTART;TZID=America/New_York:20240309T120000",
+            "P1D",
+            datetime(2024, 3, 10, 16, tzinfo=timezone.utc),
+        ),
+        (
+            "DTSTART;TZID=America/New_York:20240309T120000",
+            "PT24H",
+            datetime(2024, 3, 10, 17, tzinfo=timezone.utc),
+        ),
+    ],
+)
+def test_ics_import_retains_event_duration(start, duration, expected_end):
+    ics = f"""BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:duration
+{start}
+DURATION:{duration}
+BEGIN:VALARM
+ACTION:DISPLAY
+DESCRIPTION:reminder
+TRIGGER:-PT15M
+DURATION:PT1M
+REPEAT:1
+END:VALARM
+END:VEVENT
+END:VCALENDAR"""
+
+    (event,) = parse_ics(ics.encode())
+
+    assert event.end_time == expected_end.timestamp()
 
 
 def test_parse_ics_keeps_tzid_and_folds_override_into_master_metadata():

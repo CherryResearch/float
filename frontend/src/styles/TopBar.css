@@ -1,8 +1,6 @@
 /* TopBar component styling */
 :root {
-  --topbar-control-width: clamp(104px, 12vw, 140px);
   --topbar-mode-chip-width: 84px; /* widest mode label: "server" */
-  --topbar-approval-chip-width: 92px; /* widest approval label: "high risk only" */
 }
 
 .topbar-appbar {
@@ -11,6 +9,7 @@
   box-shadow: none;
   border-bottom: none;
   z-index: var(--layer-header);
+  pointer-events: none;
 }
 
 .topbar-toolbar {
@@ -27,26 +26,8 @@
   pointer-events: auto;
 }
 
-.topbar-left {
-  display: flex;
-  align-items: center;
-  gap: var(--space-md);
-  /* Allow the session name to shrink and ellipsize within grid */
-  min-width: 0;
-}
-
-.topbar-title {
-  margin: 0;
-  font-size: 1.25rem;
-  flex: 0 0 auto;
-}
-
-.topbar-link {
-  color: inherit;
-  text-decoration: none;
-}
-
 .session-name {
+  grid-column: 1;
   color: var(--color-text-muted);
   font-size: 0.875rem;
   /* Single-line ellipsis in the TopBar */
@@ -55,20 +36,31 @@
   white-space: nowrap;
   min-width: 0;
   max-width: 48ch;
-  flex: 1 1 auto;
 }
 
-.topbar-tabs {
-  /* Center column handled by grid; keep content intrinsic */
-  margin-left: 0;
+.topbar-tabs.MuiTabs-root {
+  grid-column: 2;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 0;
+  padding-block: 4px;
+  align-self: stretch;
+  align-items: center;
   justify-self: center;
 }
 
 .topbar-tabs .MuiTab-root {
   text-transform: lowercase;
-  min-height: 36px;
+  min-height: 32px;
+  min-width: 0;
+  padding: 4px 10px;
   border-radius: 999px;
   transition: color 140ms ease, background-color 140ms ease;
+}
+
+.topbar-tabs .MuiTab-root:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -2px;
 }
 
 .topbar-tabs .MuiTab-root.Mui-selected {
@@ -116,9 +108,11 @@ body.dark-mode .topbar-tabs .MuiTab-root:hover {
 }
 
 .topbar-actions {
+  grid-column: 3;
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
+  min-width: 0;
   justify-content: flex-end;
   flex-wrap: nowrap;
 }
@@ -128,8 +122,8 @@ body.dark-mode .topbar-tabs .MuiTab-root:hover {
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   border-radius: var(--radius-sm);
   padding: 2px;
   cursor: pointer;
@@ -137,11 +131,13 @@ body.dark-mode .topbar-tabs .MuiTab-root:hover {
   text-decoration: none;
 }
 
-/* Keep model select and server URL input visually identical in width/size */
+/* Fields shrink together before the controls move into the popover. */
 .topbar-actions .model-select,
+.topbar-actions .runtime-select,
 .topbar-actions .server-ip-input,
-.topbar-mobile-controls-row .model-select,
-.topbar-mobile-controls-row .server-ip-input {
+.topbar-compact-controls-row .model-select,
+.topbar-compact-controls-row .runtime-select,
+.topbar-compact-controls-row .server-ip-input {
   background: var(--glass-tint);
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-sm);
@@ -152,14 +148,43 @@ body.dark-mode .topbar-tabs .MuiTab-root:hover {
   display: block;
   margin: 0;
   box-sizing: border-box;
-  flex: 0 0 var(--topbar-control-width);
-  width: var(--topbar-control-width);
-  min-width: var(--topbar-control-width);
-  max-width: var(--topbar-control-width);
+  flex: 0 1 120px;
+  width: 120px;
+  min-width: 84px;
+}
+
+.topbar-actions .runtime-select,
+.topbar-compact-controls-row .runtime-select {
+  flex-basis: 150px;
+  width: 150px;
+  max-width: 190px;
+  text-overflow: ellipsis;
+}
+
+.runtime-select option,
+.model-select option,
+.model-select optgroup {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.runtime-selection-message {
+  max-width: 230px;
+  color: var(--color-text);
+  font-size: 0.78rem;
+}
+
+.runtime-model-warning {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  color: var(--color-text);
+  font-size: 0.78rem;
 }
 
 .topbar-actions .model-select,
-.topbar-mobile-controls-row .model-select {
+.topbar-compact-controls-row .model-select {
   text-overflow: ellipsis;
 }
 
@@ -177,8 +202,10 @@ body.dark-mode .topbar-tabs .MuiTab-root:hover {
 
 /* Circular theme toggle with hover like sidebar buttons */
 .topbar-theme-toggle {
-  width: 32px;
-  height: 32px;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
   border-radius: 9999px;
   display: inline-flex;
   align-items: center;
@@ -205,34 +232,34 @@ body.dark-mode .topbar-theme-toggle:hover {
   background-color: color-mix(in oklab, var(--color-primary) 72%, rgba(255, 255, 255, 0.08));
 }
 
-.topbar-mobile-menu-toggle {
+.topbar-compact-menu-toggle {
   border: 1px solid color-mix(in oklab, var(--color-primary) 28%, var(--glass-border) 72%);
 }
 
-.topbar-mobile-menu-icon {
+.topbar-compact-menu-icon {
   font-size: 0.85rem;
   line-height: 1;
   transform: translateY(1px);
   transition: transform 140ms ease;
 }
 
-.topbar-mobile-menu-toggle.open .topbar-mobile-menu-icon {
+.topbar-compact-menu-toggle.open .topbar-compact-menu-icon {
   transform: translateY(-1px) rotate(180deg);
 }
 
-.topbar-mobile-controls-wrap {
+.topbar-compact-controls-wrap {
   width: min(var(--center-rail-width, var(--center-rail-max)), 100%);
   margin: 6px auto 0;
   padding: 0 12px;
-  pointer-events: auto;
   display: flex;
   justify-content: flex-end;
 }
 
-.topbar-mobile-controls-popover {
+.topbar-compact-controls-popover {
   margin: 0;
   width: auto;
   max-width: 100%;
+  pointer-events: auto;
   background:
     var(--glass-sheen),
     linear-gradient(
@@ -250,15 +277,17 @@ body.dark-mode .topbar-theme-toggle:hover {
   padding: 8px 10px;
 }
 
-.topbar-mobile-controls-popover::-webkit-scrollbar {
+.topbar-compact-controls-popover::-webkit-scrollbar {
   display: none;
 }
 
-.topbar-mobile-controls-row {
+.topbar-compact-controls-row {
   display: flex;
   align-items: center;
   gap: 3px;
-  width: max-content;
+  row-gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
   min-width: 0;
 }
 
@@ -306,56 +335,48 @@ body.dark-mode .chip:hover {
   max-width: var(--topbar-mode-chip-width);
 }
 
-.approval-chip {
-  box-sizing: border-box;
-  flex: 0 0 var(--topbar-approval-chip-width);
-  width: var(--topbar-approval-chip-width);
-  min-width: var(--topbar-approval-chip-width);
-  max-width: var(--topbar-approval-chip-width);
+.topbar-actions .backend-chip,
+.topbar-compact-controls-row .backend-chip {
+  flex-basis: 56px;
+  width: 56px;
+  min-width: 56px;
+}
+
+.ui-icon-action.approval-chip {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-color: var(--glass-border);
+  border-radius: 50%;
+  background: var(--glass-tint);
+}
+
+.ui-icon-action.approval-chip > svg {
+  font-size: 17px;
 }
 
 @media (max-width: 900px), (orientation: landscape) and (max-width: 1000px) and (max-height: 600px) {
   .session-name {
     display: none;
   }
-
-  .topbar-tabs {
-    overflow-x: auto;
-  }
 }
 
 /* Compact TopBar controls on narrow/portrait screens */
 @media (max-width: 600px), (orientation: portrait) and (max-width: 900px), (orientation: landscape) and (max-width: 1000px) and (max-height: 600px) {
-  :root {
-    --topbar-control-width: clamp(80px, 42vw, 104px);
-    --topbar-mode-chip-width: 72px;
-    --topbar-approval-chip-width: 86px;
-  }
-  .topbar-content { min-height: var(--topbar-height); height: auto; padding: 4px 10px; gap: 4px; }
-  .topbar-left { gap: 8px; }
-  .topbar-title { font-size: 1.1rem; }
+  :root { --topbar-mode-chip-width: 72px; }
+  .chip { height: 26px; padding: 0 6px; font-size: 0.8rem; }
+  .topbar-content { padding: 4px 8px; gap: 4px; }
   .topbar-tabs .MuiTab-root {
-    min-height: 32px;
-    min-width: 60px;
-    padding: 0 8px;
+    padding: 4px 6px;
     font-size: 0.8rem;
   }
-  .topbar-actions {
-    flex-wrap: nowrap;
-    gap: 4px;
-    overflow: visible;
-  }
-  .topbar-mobile-controls-wrap {
+  .topbar-compact-controls-wrap {
     margin-top: 4px;
     padding: 0 8px;
   }
-  .topbar-mobile-controls-popover {
+  .topbar-compact-controls-popover {
     padding: 6px 8px;
   }
-  .chip { height: 26px; padding: 0 6px; font-size: 0.8rem; }
-  .topbar-actions select,
-  .topbar-actions .server-ip-input,
-  .topbar-mobile-controls-row select,
-  .topbar-mobile-controls-row .server-ip-input { height: 26px; font-size: 0.8rem; padding: 2px 6px; }
-  .topbar-theme-toggle { width: 28px; height: 28px; }
+  .topbar-compact-controls-row .model-select,
+  .topbar-compact-controls-row .server-ip-input { width: 96px; flex-basis: 96px; font-size: 0.8rem; padding: 2px 6px; }
 }

@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const delay = (milliseconds) =>
   new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -178,30 +179,38 @@ const stopChromiumTree = (child) => {
   }
 };
 
-const main = async () => {
-  const args = parseArgs(process.argv.slice(2));
-  const browserPath = path.resolve(args.browser || "");
-  const outputPath = path.resolve(args.output || "");
-  const targetUrl = args.url;
-  const width = Number(args.width);
-  const height = Number(args.height);
-  const deviceScaleFactor = Number(args.dpr);
-  const timeoutMs = Number(args["timeout-ms"] || 30000);
-  const settleMs = Math.min(Number(args["settle-ms"] || 1200), 5000);
-  const landscape = width > height;
-  if (
-    !browserPath ||
-    !outputPath ||
-    !targetUrl ||
-    !Number.isInteger(width) ||
-    !Number.isInteger(height) ||
-    !Number.isFinite(deviceScaleFactor)
-  ) {
-    throw new Error("Missing or invalid Chromium capture arguments.");
-  }
+export const setChromiumViewport = async (cdp, { width, height, deviceScaleFactor = 1, mobileUserAgent }) => {
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width, height, deviceScaleFactor,
+    mobile: Boolean(mobileUserAgent),
+    screenWidth: width,
+    screenHeight: height,
+    screenOrientation: {
+      angle: width > height ? 90 : 0,
+      type: width > height ? "landscapePrimary" : "portraitPrimary",
+    },
+  });
+  await cdp.send("Emulation.setTouchEmulationEnabled", {
+    enabled: Boolean(mobileUserAgent),
+    ...(mobileUserAgent && { maxTouchPoints: 5 }),
+  });
+  await cdp.send("Network.setUserAgentOverride", {
+    userAgent: mobileUserAgent || "",
+    ...(mobileUserAgent && { platform: "Android" }),
+  });
+};
+
+export const withChromiumPage = async ({
+  browserPath,
+  width,
+  height,
+  deviceScaleFactor = 1,
+  mobileUserAgent,
+  timeoutMs = 30000,
+}, usePage) => {
   if (typeof WebSocket !== "function") {
     throw new Error(
-      "Pixel 9 capture needs a Node.js runtime with global WebSocket support (Node.js 22 or newer is recommended).",
+      "Chromium capture needs a Node.js runtime with global WebSocket support (Node.js 22 or newer is recommended).",
     );
   }
 
@@ -217,6 +226,7 @@ const main = async () => {
         "--hide-scrollbars",
         "--no-first-run",
         "--no-default-browser-check",
+        `--window-size=${width},${height}`,
         "--remote-debugging-port=0",
         `--user-data-dir=${profilePath}`,
         "about:blank",
@@ -231,27 +241,59 @@ const main = async () => {
       cdp.send("Runtime.enable"),
       cdp.send("Network.enable"),
     ]);
-    await cdp.send("Emulation.setDeviceMetricsOverride", {
-      width,
-      height,
-      deviceScaleFactor,
-      mobile: true,
-      screenWidth: width,
-      screenHeight: height,
-      screenOrientation: {
-        angle: landscape ? 90 : 0,
-        type: landscape ? "landscapePrimary" : "portraitPrimary",
-      },
-    });
-    await cdp.send("Emulation.setTouchEmulationEnabled", {
-      enabled: true,
-      maxTouchPoints: 5,
-    });
-    await cdp.send("Network.setUserAgentOverride", {
-      userAgent: args.ua,
-      platform: "Android",
-    });
+    await setChromiumViewport(cdp, { width, height, deviceScaleFactor, mobileUserAgent });
 
+    return await usePage(cdp);
+  } finally {
+    try {
+      if (cdp && browserProcess?.exitCode == null) {
+        await Promise.race([cdp.send("Browser.close"), delay(1000)]);
+      }
+      cdp?.socket.close();
+    } catch {
+      // Cleanup continues with the task-owned Chromium process tree.
+    }
+    if (browserProcess?.exitCode == null) stopChromiumTree(browserProcess);
+    try {
+      await rm(profilePath, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100,
+      });
+    } catch {
+      // Windows may briefly retain a Chromium profile lock after taskkill.
+    }
+  }
+};
+
+const main = async () => {
+  const args = parseArgs(process.argv.slice(2));
+  const targetUrl = args.url;
+  const width = Number(args.width);
+  const height = Number(args.height);
+  const deviceScaleFactor = Number(args.dpr);
+  const timeoutMs = Number(args["timeout-ms"] || 30000);
+  const settleMs = Math.min(Number(args["settle-ms"] || 1200), 5000);
+  if (
+    !args.browser ||
+    !args.output ||
+    !targetUrl ||
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    !Number.isFinite(deviceScaleFactor)
+  ) {
+    throw new Error("Missing or invalid Chromium capture arguments.");
+  }
+
+  await withChromiumPage({
+    browserPath: path.resolve(args.browser),
+    width,
+    height,
+    deviceScaleFactor,
+    mobileUserAgent: args.ua,
+    timeoutMs,
+  }, async (cdp) => {
     const loaded = cdp.waitForEvent("Page.loadEventFired", timeoutMs);
     await cdp.send("Page.navigate", { url: targetUrl });
     await loaded;
@@ -303,29 +345,14 @@ const main = async () => {
       fromSurface: true,
       captureBeyondViewport: false,
     });
-    await writeFile(outputPath, Buffer.from(screenshot.data, "base64"));
+    await writeFile(path.resolve(args.output), Buffer.from(screenshot.data, "base64"));
     process.stdout.write(`${metricsResult.result?.value || "{}"}\n`);
-  } finally {
-    try {
-      cdp?.socket.close();
-    } catch {
-      // Cleanup continues with the task-owned Chromium process tree.
-    }
-    stopChromiumTree(browserProcess);
-    try {
-      await rm(profilePath, {
-        recursive: true,
-        force: true,
-        maxRetries: 10,
-        retryDelay: 100,
-      });
-    } catch {
-      // Windows may briefly retain a Chromium profile lock after taskkill.
-    }
-  }
+  });
 };
 
-main().catch((error) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  });
+}

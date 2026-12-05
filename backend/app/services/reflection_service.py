@@ -243,6 +243,31 @@ def _response_text(response: Any) -> str:
     return str(response or "")
 
 
+def _response_failure(response: Any) -> Optional[ReflectionFailure]:
+    """Recognize provider failures before their display text becomes knowledge."""
+
+    if not isinstance(response, dict):
+        return None
+    metadata = response.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    if metadata.get("empty_response") or metadata.get("category") == "empty_response":
+        return ReflectionFailure(
+            "empty_output", "Reflection provider returned no usable output."
+        )
+    # LLMService puts transport/configuration errors in metadata, while test
+    # adapters and other providers may expose the same signals at the top level.
+    if any(
+        item.get("error") or item.get("status") in {"error", "failed"}
+        for item in (response, metadata)
+    ) or metadata.get("category") in {
+        "api_key_missing",
+        "config_missing",
+        "model_missing",
+    }:
+        return ReflectionFailure("provider_error", "Reflection provider call failed.")
+    return None
+
+
 def _response_thought_trace(response: Any) -> List[JsonDict]:
     """Bound and normalize provider reasoning so reflection runs can retain it."""
 
@@ -1158,11 +1183,10 @@ class ReflectionService:
         except Exception:
             response = None
             fallback_reason = "provider_error"
-        if isinstance(response, dict) and (
-            response.get("error") or response.get("status") in {"error", "failed"}
-        ):
+        failure = _response_failure(response)
+        if failure is not None:
             response = None
-            fallback_reason = "provider_error"
+            fallback_reason = failure.category
         parsed = _extract_json_object(_response_text(response)) or {}
         return {
             "utility": _safe_float(parsed.get("utility"), 0.55),
@@ -1627,12 +1651,9 @@ class ReflectionService:
             raise ReflectionFailure(
                 "provider_error", "Reflection provider call failed."
             ) from exc
-        if isinstance(response, dict) and (
-            response.get("error") or response.get("status") in {"error", "failed"}
-        ):
-            raise ReflectionFailure(
-                "provider_error", "Reflection provider call failed."
-            )
+        failure = _response_failure(response)
+        if failure is not None:
+            raise failure
         cleaner = _skill_markdown_proposal if is_skill_proposal else _clean_text
         text = cleaner(_response_text(response), limit=8000)
         thought_trace = _response_thought_trace(response)
@@ -1691,10 +1712,9 @@ class ReflectionService:
             return self._fallback_evaluation(output, exc.category)
         except Exception:
             return self._fallback_evaluation(output, "provider_error")
-        if isinstance(response, dict) and (
-            response.get("error") or response.get("status") in {"error", "failed"}
-        ):
-            return self._fallback_evaluation(output, "provider_error")
+        failure = _response_failure(response)
+        if failure is not None:
+            return self._fallback_evaluation(output, failure.category)
         parsed = _extract_json_object(_response_text(response)) or {}
         if not parsed:
             return self._fallback_evaluation(output, "invalid_evaluation")

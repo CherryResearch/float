@@ -23,6 +23,7 @@ describe("DocumentsTab text editing", () => {
             metadatas: [
               {
                 source: "data/files/workspace/meeting-notes.md",
+                url: "https://files.example.test/download/123",
                 relative_path: "workspace/meeting-notes.md",
                 filename: "meeting-notes.md",
                 kind: "document",
@@ -85,6 +86,14 @@ describe("DocumentsTab text editing", () => {
         text: "# Updated heading\n\nAlpha",
       });
     });
+
+    fireEvent.click(within(inspector).getByRole("button", { name: /edit markdown/i }));
+    fireEvent.change(within(inspector).getByRole("textbox"), {
+      target: { value: "# Discarded draft" },
+    });
+    fireEvent.click(within(inspector).getByRole("button", { name: /cancel edit/i }));
+    expect(within(inspector).getByRole("heading", { name: "Updated heading" })).toBeInTheDocument();
+    expect(axios.put).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       fireEvent.click(screen.getByText("Filters"));

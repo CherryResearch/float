@@ -64,30 +64,35 @@ async def create_model_job(request: Request, body: ModelJobRequest):
     # Repeated clicks must reuse one process for the same model and target.
     jobs = _get_jobs_state(request.app)
     target_key = _norm_path(str(target_dir))
-    candidates = [
-        job
-        for job in jobs.values()
-        if job.get("model") == model_alias
-        and _norm_path(str(job.get("path") or "")) == target_key
-    ]
-    if candidates:
-        candidates.sort(
+
+    def latest_matching_job() -> Optional[dict]:
+        return max(
+            (
+                job
+                for job in jobs.values()
+                if job.get("model") == model_alias
+                and _norm_path(str(job.get("path") or "")) == target_key
+            ),
             key=lambda job: job.get(
                 "updated_at",
                 job.get("started_at", 0),
             ),
-            reverse=True,
+            default=None,
         )
-        job = candidates[0]
+
+    def job_response(job: dict) -> dict:
+        return {
+            "job": {
+                key: value for key, value in job.items() if not key.startswith("_")
+            },
+            **_job_progress(job),
+        }
+
+    job = latest_matching_job()
+    if job is not None:
         _refresh_job_status(job)
         if job.get("status") == "running":
-            progress = _job_progress(job)
-            return {
-                "job": {
-                    key: value for key, value in job.items() if not key.startswith("_")
-                },
-                **progress,
-            }
+            return job_response(job)
         if job.get("status") in {"paused", "error"}:
             process = _start_download_process(
                 job.get("repo_id") or repo_id,
@@ -99,13 +104,7 @@ async def create_model_job(request: Request, body: ModelJobRequest):
             job["status"] = "running"
             job["error"] = None
             job["updated_at"] = time.time()
-            progress = _job_progress(job)
-            return {
-                "job": {
-                    key: value for key, value in job.items() if not key.startswith("_")
-                },
-                **progress,
-            }
+            return job_response(job)
 
     total_size = 0
     from huggingface_hub import HfApi
@@ -142,6 +141,12 @@ async def create_model_job(request: Request, body: ModelJobRequest):
             ) from exc
         total_size = 0
 
+    # A concurrent request may have started this download during the metadata lookup.
+    latest = latest_matching_job()
+    if latest is not None and latest is not job:
+        _refresh_job_status(latest)
+        return job_response(latest)
+
     job_id = str(uuid4())
     process = _start_download_process(repo_id, target_dir, model_alias)
     job = {
@@ -159,11 +164,7 @@ async def create_model_job(request: Request, body: ModelJobRequest):
         "updated_at": time.time(),
     }
     jobs[job_id] = job
-    progress = _job_progress(job)
-    return {
-        "job": {key: value for key, value in job.items() if not key.startswith("_")},
-        **progress,
-    }
+    return job_response(job)
 
 
 @router.get("/models/jobs")

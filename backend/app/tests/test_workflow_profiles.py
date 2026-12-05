@@ -12,6 +12,12 @@ def add_backend_to_sys_path():
         sys.path.insert(0, backend_dir)
 
 
+@pytest.fixture(autouse=True)
+def isolate_workflow_data_root(tmp_path, monkeypatch):
+    # REPO_ROOT alone does not override a launcher's configured writable root.
+    monkeypatch.setenv("FLOAT_DATA_DIR", str(tmp_path / "data"))
+
+
 def test_list_addons_reads_repo_and_local_roots(tmp_path, monkeypatch):
     from app import workflow_profiles
 

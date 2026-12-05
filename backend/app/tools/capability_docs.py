@@ -313,10 +313,13 @@ def read_capability_docs(
         search = str(query or "").strip().lower()
         docs = []
         for entry in _all_docs(normalized_scope):
-            body = Path(str(entry.get("full_path") or "")).read_text(
-                encoding="utf-8",
-                errors="ignore",
-            )
+            try:
+                body = Path(str(entry.get("full_path") or "")).read_text(
+                    encoding="utf-8", errors="ignore"
+                )
+            except OSError:
+                # A document can disappear or become unreadable after discovery.
+                continue
             haystacks = [
                 str(entry.get("title") or ""),
                 str(entry.get("summary") or ""),

@@ -7,20 +7,20 @@ from fastapi.testclient import TestClient
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLOAT_DATA_DIR", str(tmp_path / "data"))
     backend_dir = Path(__file__).resolve().parents[2]
     if str(backend_dir) not in sys.path:
         sys.path.insert(0, str(backend_dir))
     from app.main import app
-    from app.utils import theme_store, user_settings
+    from app.utils import user_settings
 
     monkeypatch.setattr(
         user_settings, "USER_SETTINGS_PATH", tmp_path / "user_settings.json"
     )
-    monkeypatch.setattr(theme_store, "THEMES_DIR", tmp_path / "themes")
     return TestClient(app)
 
 
-def test_theme_routes_round_trip(client):
+def test_theme_routes_round_trip(client, tmp_path):
     payload = {
         "label": "Forest Glass",
         "slots": {
@@ -40,6 +40,8 @@ def test_theme_routes_round_trip(client):
     created = create_response.json()["theme"]
     assert created["label"] == "Forest Glass"
     assert created["id"].startswith("forest-glass")
+    theme_file = tmp_path / "data" / "themes" / f"{created['id']}.json"
+    assert theme_file.is_file()
 
     list_response = client.get("/themes")
     assert list_response.status_code == 200
@@ -61,4 +63,5 @@ def test_theme_routes_round_trip(client):
     delete_response = client.delete(f"/themes/{created['id']}")
     assert delete_response.status_code == 200
     assert delete_response.json()["status"] == "deleted"
+    assert not theme_file.exists()
     assert client.get("/themes").json()["themes"] == []

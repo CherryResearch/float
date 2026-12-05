@@ -23,10 +23,21 @@ vi.mock("../MediaViewer", () => ({
 }));
 
 import DocumentsTab from "../DocumentsTab";
+import CsvTablePreview from "../CsvTablePreview";
 
 describe("DocumentsTab CSV preview", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("limits rendered cells in wide CSVs while reporting the full width", () => {
+    const wideRow = Array.from({ length: 100 }, (_, index) => `value ${index + 1}`);
+    render(<CsvTablePreview text={`name\n${wideRow.join(",")}`} />);
+
+    expect(screen.getByText(/100 columns/)).toBeInTheDocument();
+    expect(screen.getAllByRole("columnheader")).toHaveLength(41); // 40 columns plus the row number
+    expect(screen.getAllByRole("cell")).toHaveLength(41);
+    expect(screen.getByText(/preview limited to the first 2 rows and 40 columns/i)).toBeInTheDocument();
   });
 
   it("renders workspace csv files as a client-side table preview", async () => {

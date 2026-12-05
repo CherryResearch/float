@@ -9,6 +9,28 @@ import {
 } from "../App";
 
 describe("App event merging", () => {
+  it("keeps independent orchestrator receipts as separate events in snapshots and live reductions", () => {
+    const receipts = ["room-booking", "room-booking", "booking-copy"].map((key, timestamp) => ({
+      type: "thought", agent_id: "orchestrator", request_id: "same-batch", timestamp,
+      content: `memory upserted: ${key}`,
+    }));
+    expect(receipts.reduce(appendAgentEvent, [])).toEqual(receipts);
+    const state = receipts.reduce(reduceAgentState, { byId: {}, order: [] });
+    expect(state.byId.orchestrator.events).toEqual(receipts);
+  });
+
+  it("continues a thought in the same message or ordered stream and separates a new request", () => {
+    for (const scope of [
+      { session_id: "s", message_id: "m", agent_id: "m" },
+      { session_id: "s", agent_id: "s", offset: 0 },
+    ]) {
+      const first = { ...scope, type: "thought", request_id: "a", content: "Think" };
+      const second = { ...first, content: "ing", ...(scope.offset === 0 ? { offset: 1 } : {}) };
+      const events = appendAgentEvent([first], second);
+      expect(events.map((event) => event.content)).toEqual(["Thinking"]);
+      expect(appendAgentEvent(events, { ...second, request_id: "b", content: "Another" })).toHaveLength(2);
+    }
+  });
   it("does not reactivate a completed agent when an earlier request's thought arrives late", () => {
     const scope = { session_id: "s", message_id: "m", agent_id: "m", request_id: "r1" };
     let state = reduceAgentState({ byId: {}, order: [] }, { ...scope, type: "stream", status: "complete", agent_status: "complete" });

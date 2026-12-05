@@ -37,6 +37,8 @@ float leverages language models and a modular architecture to provide a platform
 ## Command entry shortcuts
 float's composer understands inline command tokens so you can trigger tools or search helpers without leaving the textarea. Typing `%{toolname}` (e.g. `%remember ...`) immediately flags the name as a tool call, `./` starts file search, `//` starts embedded-memory search, and `.//` blends both result sets. Suggestions appear alphabetically (like a terminal's `Tab` completion), render with a hyperlink-like treatment, and backspace at the end of a linked argument removes the link without losing the text.
 
+**Settings → Output → Self** holds Float’s observations about its own habits and changing views. The file starts empty. By default Float can write a note, and chats on your device include up to 600 characters in the selected local or hosted model’s context. You can edit the notes, see which chat they came from, restore earlier text, limit excerpts to local models, or turn writing and chat use off independently.
+
 | Trigger | Behavior |
 | --- | --- |
 | `%{toolname}` (for example `%remember ...`) | Calls a registered tool with the rest of the line as the payload. Suggestions are alphabetical and Tab accepts the highlighted entry before you finish typing the arguments. |
@@ -261,6 +263,13 @@ Run notebooks in the Poetry environment by installing a kernel once:
 
 Most flags are per-run. Sticky port/browser state is stored in `.dev_state.json`, while the Sync panel's explicit `Visible on LAN` choice is stored in runtime-owned user settings.
 
+Interactive terminals show a coloured ASCII banner with clickable frontend/API links
+in the top seven rows and timestamped service output below. The header adapts when
+the terminal is resized; small or unsupported terminals use ordinary scrolling
+output. Redirected output stays plain. `NO_COLOR` disables colours and styled links.
+The frontend fails clearly if its selected port is occupied, so the displayed URL
+always matches the requested port.
+
 - `--dev` / `-dev`: enable the Dev Panel and backend source auto-reload for this run only (sets `FLOAT_DEV_MODE=true`; does not write `.env`). The normal launcher keeps reload off so `Visible on LAN` can safely restart only the backend; a reload-enabled session saves the preference but asks for a full restart.
 - `--server` / `--backend-only`: start backend only (skip frontend).
 - `--ui` / `--frontend-only`: start frontend only (skip backend).
@@ -273,6 +282,8 @@ Most flags are per-run. Sticky port/browser state is stored in `.dev_state.json`
 - `--sticky-ports` / `--no-sticky-ports`: reuse last ports or choose new ports each run.
 - `--no-open`: do not open a browser tab on launch.
 - `--open-once`: open the browser only the first time (sticky across restarts).
+- `--plain`: disable terminal styling and the fixed header.
+- `--no-pinned-header`: keep the coloured banner with ordinary scrolling output.
 
 ### Desktop shortcut (Windows)
 
@@ -299,7 +310,7 @@ curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/master/install.sh | bash
 
 nvm install --lts
 
-Install Redis if you plan to run Celery/background workers. Install Postgres only for the optional Postgres backend path.
+Install Redis if you plan to run Celery/background workers. Float stores memory and knowledge in SQLite. The experimental Compose stack offers a separate Postgres profile for custom integrations that use it.
 
 sudo apt-get install redis-server
 
@@ -351,10 +362,11 @@ For more detail, see `docs/feature_overviews/personalization-and-modules.md`.
 
 ### Voice Setup
 
-Float now has two voice transport paths:
+Select a voice connection in Settings.
 
-- OpenAI Realtime is the current cloud-default path. Set `OPENAI_API_KEY` and keep `FLOAT_STREAM_BACKEND=api` (the current default). `/api/voice/connect` will mint an ephemeral client secret and return the browser-facing Realtime connect URL; the frontend then establishes WebRTC directly to OpenAI.
-- LiveKit remains available as a fallback. Set `FLOAT_STREAM_BACKEND=livekit` plus the LiveKit credentials below if you want the older room/token flow instead.
+- OpenAI Realtime is the default. Set `OPENAI_API_KEY` and keep `FLOAT_STREAM_BACKEND=api`. Float mints a short-lived credential for the browser.
+- GPT-Live is an opt-in continuous conversation with separate speaker captions. Set `FLOAT_STREAM_BACKEND=gpt-live` and use an OpenAI project with GPT-Live access. Float negotiates the session with the project key on the backend.
+- LiveKit joins a room you operate. Set `FLOAT_STREAM_BACKEND=livekit` and the credentials below. A second participant or a room agent supplies the other side of the conversation.
 
 OpenAI Realtime optional settings:
 
@@ -376,7 +388,7 @@ LIVEKIT_API_KEY=your_livekit_api_key
 LIVEKIT_SECRET=your_livekit_secret
 ```
 
-In Realtime API mode the browser streams directly to OpenAI, so `/api/voice/stream` is not used. In LiveKit mode, `/api/voice/connect` returns the room token and the older worker-backed streaming path remains available. Live browser verification is still recommended for microphone permissions, turn-taking, and transcript/event surfacing.
+For local models, record a turn into the normal composer, send it to your selected local or Server/LAN model, and use a configured speech model for playback. The voice guide includes the LiveKit loopback test and a Pipecat trial for a local model server. [Voice setup and testing](docs/function%20descriptions/live_mode.md)
 
 ### Runtime and Tool Catalog
 
@@ -386,7 +398,7 @@ Float's runtime selectors are lane-based rather than a fixed model zoo. The tabl
 | --- | --- | --- |
 | Chat LLM | Cloud API default `chat-latest` (`GPT latest (...)` in UI); direct local default `gpt-oss-20b`; custom OpenAI-compatible API, Server/LAN, LM Studio, or Ollama endpoints. | Chat can route through API, direct local Transformers, managed local providers, or Server/LAN. Runtime parity is still in progress. |
 | Gemma 4 | Direct local `gemma-4-E2B-it`; larger Gemma 4 checkpoints through Server/LAN or managed providers. | Still-image plus text is the current local target. Live/multimodal work is experimental. |
-| Speech and live voice | OpenAI Realtime for live voice; OpenAI TTS/STT by default; local voice paths remain experimental. | Browser microphone and transcript behavior still need live smoke testing after changes. |
+| Speech and live voice | OpenAI Realtime, opt-in GPT-Live, or a configured LiveKit room. Recorded dictation and reply playback can use local models. | GPT-Live supports a bounded Float tool catalog lookup. LiveKit conversations need a second participant or a room agent. |
 | Retrieval and memory | SQLite durable store, Chroma retrieval mirror, optional provider embeddings, and optional Weaviate backend. | Durable memories and vector retrieval are deliberately separate so private or long-form text does not have to be mirrored everywhere. |
 | Attachments and media | Images, PDFs, and common audio files through chat attachments and the media viewer. | Captions, retrieval indexing, and media metadata are visible in the UI but still evolving. |
 | Tool discovery | `help`, `tool_help`, and `tool_info`. | Default help is curated. Ask for brief detail, a family, or an exact `tool_info` lookup when a model needs schema details. |
@@ -429,6 +441,8 @@ Float-specific Codex skills live in a separate repository so the app code and th
 - `https://github.com/CherryResearch/float-codex-skills`
 
 ### Docker Backend Image (experimental)
+
+Existing Compose installations should back up both the API and worker containers before recreating either one. The newer Compose layout shares SQLite and blob volumes between services. [Compose storage and migration](docs/environment%20setup.md#before-upgrading-an-existing-compose-project)
 
 The Poetry launcher is the recommended alpha path. The backend Dockerfile remains available for image experiments, but Docker is not the supported deployment path for this patch.
 

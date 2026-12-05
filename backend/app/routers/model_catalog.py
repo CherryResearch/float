@@ -12,6 +12,7 @@ from app.services.model_inventory_service import (
     filter_openai_model_ids,
     get_cached_openai_models,
     openai_model_alias_metadata,
+    openai_model_details,
     responses_api_base,
     store_cached_openai_models,
 )
@@ -30,6 +31,7 @@ from app.utils.user_model_catalog import (
 )
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 router = APIRouter()
 
@@ -88,9 +90,7 @@ async def register_local_model(payload: LocalModelRegistrationPayload):
 async def register_huggingface_model(payload: HuggingFaceModelRegistrationPayload):
     try:
         repo_id = normalize_hf_repo_id(payload.url)
-        candidate_alias = normalize_user_model_alias(
-            payload.alias or repo_id.rsplit("/", 1)[-1]
-        )
+        candidate_alias = normalize_user_model_alias(payload.alias, repo_id)
         static_aliases = {alias.lower() for alias in MODEL_REGISTRY}
         local_aliases = {
             str(entry.get("alias") or "").lower()
@@ -126,13 +126,14 @@ async def unregister_model(alias: str):
 
 
 def _catalog_payload(
-    model_ids: list[str],
+    model_details: list[dict[str, Any]],
     *,
     include_non_chat: bool,
     selected_model: Optional[str],
 ) -> Dict[str, Any]:
+    details_by_id = {entry["id"]: entry for entry in model_details}
     models = filter_openai_model_ids(
-        model_ids,
+        list(details_by_id),
         include_non_chat=include_non_chat,
     )
     payload: Dict[str, Any] = {"models": models}
@@ -140,6 +141,8 @@ def _catalog_payload(
     if aliases:
         payload["model_aliases"] = aliases
     payload.update(build_model_catalog(models, selected_model=selected_model))
+    for entry in payload["catalog"]:
+        entry.update(details_by_id.get(entry["id"], {}))
     return payload
 
 
@@ -166,7 +169,9 @@ async def openai_models(
 
     headers = {"Authorization": f"Bearer {api_key}"}
     url = f"{base.rstrip('/')}/models"
-    response = http_session.get(url, headers=headers, timeout=10)
+    response = await run_in_threadpool(
+        http_session.get, url, headers=headers, timeout=10
+    )
     try:
         response.raise_for_status()
     except Exception as exc:
@@ -174,22 +179,10 @@ async def openai_models(
             status_code=response.status_code,
             detail=response.text,
         ) from exc
-    data = response.json()
-    raw = data.get("data", []) if isinstance(data, dict) else []
-    if not isinstance(raw, list):
-        raw = []
-    model_ids = sorted(
-        {
-            entry.get("id")
-            for entry in raw
-            if isinstance(entry, dict)
-            and isinstance(entry.get("id"), str)
-            and entry.get("id")
-        }
-    )
-    store_cached_openai_models(base, api_key, model_ids)
+    model_details = openai_model_details(response.json(), base)
+    store_cached_openai_models(base, api_key, model_details)
     return _catalog_payload(
-        model_ids,
+        model_details,
         include_non_chat=include_non_chat,
         selected_model=selected_model,
     )

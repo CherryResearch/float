@@ -1,4 +1,4 @@
-import { isLocalRuntimeEntry } from "./modelUtils";
+import { isLocalRuntimeEntry, resolveServerRuntimeModel } from "./modelUtils";
 import {
   formatProviderLastOperation,
   isChatCapableProviderModelName,
@@ -197,7 +197,6 @@ const resolveServerContract = (input, now) => {
     input.serverLoadedModel,
     serverRuntime.loaded_model,
   );
-  const model = firstText(loadedModel, configuredModel, serverRuntime.model);
   const models = (Array.isArray(input.serverModels)
       ? input.serverModels
       : Array.isArray(serverRuntime.models)
@@ -211,10 +210,10 @@ const resolveServerContract = (input, now) => {
       models.some((entry) => cleanStatus(entry) === cleanStatus(configuredModel)),
   );
   const configuredModelMismatch = Boolean(
-    configuredModel &&
-      ((loadedModel && cleanStatus(loadedModel) !== cleanStatus(configuredModel)) ||
-        (models.length > 0 && !configuredModelInInventory)),
+    configuredModel && !configuredModelInInventory &&
+      (models.length > 0 || (loadedModel && cleanStatus(loadedModel) !== cleanStatus(configuredModel))),
   );
+  const model = resolveServerRuntimeModel(configuredModel, loadedModel, models) || cleanText(serverRuntime.model);
   const status = cleanStatus(input.serverStatus || serverRuntime.status);
   const loading = Boolean(input.loading || input.serverLoading);
   const error = firstText(input.error, input.serverError, serverRuntime.error);

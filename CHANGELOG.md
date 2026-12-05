@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-12-04 alpha patch
+
+- Made tool conversations more resilient to interrupted requests, repeated
+  continuations, and delayed results. Completed answers stay intact, and saved
+  tool results can support recovery without repeating completed work.
+- Improved Workspace discovery with filename filtering, resumable listings and
+  text reads, clearer file errors, and better evidence retention across tool rounds.
+- Added direct runtime/profile selection for API, TML, LM Studio and custom
+  endpoints. Model-selection warnings and earlier mismatch checks make server
+  behavior clearer; runtime status stays tied to the selected endpoint and its
+  controls remain usable on narrower screens.
+- Unified recall across notes and documents, added reviewed memory consolidation
+  and traceable recall, and introduced editable Self notes.
+- Improved GPT-Live and local voice recovery, Documents source explanations,
+  Sync review visibility, and responsive chat controls. Retired prototype task
+  chains and simplified background-service setup.
+- Improved launcher terminal output and shutdown handling, with clear service
+  links and plain-output options.
+- Hardened release updates to preserve runtime data, reject redirected paths,
+  and verify snapshot contents before installation or replacement.
+- Updated compatible frontend dependencies to address reported security advisories.
+
+Known follow-ups include complete recovery of intermediate/sidebar text after
+reload, reflection runtime inheritance, explicit model selection for direct API
+calls, and broader retrieval and answer-quality evaluation. Existing local-only
+restrictions on graph-backed background generation remain. Continuous room
+agents and Gemini Live are outside this patch.
+
 ## 2026-10-30 alpha patch
 
 - Repaired chat request ownership when switching conversations or models,

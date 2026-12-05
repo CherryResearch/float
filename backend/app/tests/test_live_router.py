@@ -5,6 +5,7 @@ import pytest
 import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 CATALOG_TEMPLATE = {
     "provider": "livekit",
@@ -49,15 +50,44 @@ def test_session_negotiation(monkeypatch, tmp_path):
     assert resp.json()["provider"] == "pipecat"
 
 
-def test_stream_routing_and_provider_switch(monkeypatch, tmp_path):
-    livekit_cfg = write_catalog(tmp_path, "livekit")
-    pipecat_cfg = write_catalog(tmp_path, "pipecat")
+@pytest.mark.parametrize("provider", ["livekit", "pipecat", "unrecognized"])
+def test_prototype_reports_catalog_only_and_closes_media_routes(
+    monkeypatch, tmp_path, provider
+):
+    catalog = write_catalog(tmp_path, provider)
+    monkeypatch.setenv("MODEL_CATALOG_PATH", str(catalog))
     client = create_client()
-
-    monkeypatch.setenv("MODEL_CATALOG_PATH", str(livekit_cfg))
+    status = client.post("/live/session").json()
+    assert status["provider"] == provider
+    assert status["status"] == "catalog_only"
+    assert client.post("/live/image").status_code == 410
+    assert client.post("/live/worker-event", json={"event": "speak"}).status_code == 410
     with client.websocket_connect("/live/ws") as ws:
-        assert ws.receive_text() == "livekit stream"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_text()
+    assert closed.value.code == 1008
 
-    monkeypatch.setenv("MODEL_CATALOG_PATH", str(pipecat_cfg))
-    with client.websocket_connect("/live/ws") as ws:
-        assert ws.receive_text() == "pipecat stream"
+
+def test_pipecat_health_check_reports_unreachable_local_model(monkeypatch, tmp_path):
+    import config
+
+    path = tmp_path / "voice.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "provider": "pipecat",
+                "models": {
+                    "llm": {"local": "http://localhost:8000"},
+                    "speech": {"local": "whisper"},
+                },
+                "defaults": {"voice": {"stt": "local", "llm": "local", "tts": "local"}},
+            }
+        )
+    )
+    monkeypatch.setenv("MODEL_CATALOG_PATH", str(path))
+    monkeypatch.setattr(config, "_endpoint_is_healthy", lambda *args, **kwargs: False)
+    client = create_client()
+    assert client.post("/live/session").json()["readiness"]["voice"]["ready"]
+    probed = client.post("/live/session?check_health=true").json()["readiness"]["voice"]
+    assert not probed["ready"]
+    assert probed["missing"] == ["llm"]

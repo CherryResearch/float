@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -13,6 +14,8 @@ import requests
 from app import config as app_config
 from app import hooks
 from app.services import privacy_filter_service
+from app.services.recall_ranking import memory_key_from_meta, rank_lexical_candidates
+from app.services.temporal_recall import current_source_states
 from app.services.text_chunks import chunk_text as shared_chunk_text
 from app.utils import privacy_policy
 from app.utils.knowledge_store import KnowledgeStore
@@ -30,6 +33,9 @@ except Exception as e:  # pragma: no cover - missing dep
 
 http_session = requests.Session()
 logger = logging.getLogger(__name__)
+_query_used_hash: ContextVar[bool | None] = ContextVar(
+    "rag_query_used_hash", default=None
+)
 
 
 def _is_fatal_base_exception(exc: BaseException) -> bool:
@@ -38,6 +44,8 @@ def _is_fatal_base_exception(exc: BaseException) -> bool:
 
 def _simple_embed(text: str) -> list[float]:
     """Return a deterministic embedding from text."""
+    if _query_used_hash.get() is not None:
+        _query_used_hash.set(True)
     digest = hashlib.sha256(text.encode()).digest()
     return [b / 255 for b in digest[:32]]
 
@@ -464,8 +472,8 @@ class _WeaviateBackend:
                     return_metadata=MetadataQuery(distance=True),
                 )
                 payload = getattr(response, "objects", None) or []
-            except Exception:
-                return []
+            except Exception as exc:
+                raise _VectorBackendError("Weaviate query failed") from exc
             matches: list[Dict[str, Any]] = []
             for entry in payload:
                 doc_id, props = self._v4_object_payload(entry)
@@ -496,9 +504,11 @@ class _WeaviateBackend:
                 .with_additional(["distance", "id"])
                 .do()
             )
+            if result.get("errors"):
+                raise _VectorBackendError("Weaviate returned query errors")
             payload = result.get("data", {}).get("Get", {}).get(self.class_name, [])
-        except Exception:
-            return []
+        except Exception as exc:
+            raise _VectorBackendError("Weaviate query failed") from exc
         matches: list[Dict[str, Any]] = []
         for entry in payload or []:
             props = dict(entry or {})
@@ -853,6 +863,7 @@ class _ChromaBackend:
             query_embedding = None
 
         merged: Dict[str, Dict[str, Any]] = {}
+        completed = False
         for collection in self._iter_candidate_collections():
             res = None
             if isinstance(query_embedding, list) and query_embedding:
@@ -862,7 +873,9 @@ class _ChromaBackend:
                         n_results=int(top_k),
                         include=["metadatas", "documents", "distances"],
                     )
-                except BaseException:
+                except BaseException as exc:
+                    if _is_fatal_base_exception(exc):
+                        raise
                     res = None
             if res is None:
                 try:
@@ -871,8 +884,11 @@ class _ChromaBackend:
                         n_results=int(top_k),
                         include=["metadatas", "documents", "distances"],
                     )
-                except BaseException:
+                except BaseException as exc:
+                    if _is_fatal_base_exception(exc):
+                        raise
                     continue
+            completed = True
             ids_matrix = res.get("ids") or []
             if not ids_matrix:
                 continue
@@ -913,6 +929,8 @@ class _ChromaBackend:
                     "score": score,
                 }
 
+        if not completed:
+            raise _VectorBackendError("No Chroma collection could complete the query")
         matches = list(merged.values())
         matches.sort(
             key=lambda item: float(item.get("score"))
@@ -1581,6 +1599,9 @@ class RAGService:
             metadata["retrieval_mirror_status"] = "skipped_privacy"
         else:
             metadata.pop("retrieval_mirror_status", None)
+        # Canonical rows can outlive their optional mirror. Preserve the
+        # effective indexing choice for independent text search in chat.
+        metadata["recall_indexed"] = bool(mirror_vector)
         if self.canonical_store is None:
             if not mirror_vector:
                 self._delete_vector_only_by_source(
@@ -1710,6 +1731,34 @@ class RAGService:
     def _remote_retrieval(self) -> bool:
         return self.embedding_model.lower().startswith("api:") or isinstance(
             self.backend, _WeaviateBackend
+        )
+
+    def text_candidate_was_indexed(self, metadata: Dict[str, Any]) -> bool:
+        if "recall_indexed" in metadata:
+            return metadata["recall_indexed"] is True
+        # Older documents lack the indexing flag. Verify membership only on
+        # a local backend; the ordinary vector path still serves remote hits.
+        if self._remote_retrieval():
+            return False
+        source = metadata.get("root_source") or metadata.get("source")
+        knowledge_id = metadata.get("knowledge_id")
+        if not isinstance(source, str) or not source or not knowledge_id:
+            return False
+        try:
+            if int(metadata.get("chunk_count") or 1) > 1:
+                source = (
+                    source.split("#chunk:", 1)[0]
+                    + "#chunk:"
+                    + str(int(metadata.get("chunk_index") or 0) + 1)
+                )
+            row = self.backend.get_doc(_doc_id_for_source(source))
+        except Exception:
+            return False
+        stored = row.get("properties") if isinstance(row, dict) else None
+        return (
+            isinstance(stored, dict)
+            and stored.get("source") == source
+            and stored.get("knowledge_id") == knowledge_id
         )
 
     def _add_text(
@@ -1902,6 +1951,14 @@ class RAGService:
             return
         self.backend.update_doc(doc_id, text, merged)
 
+    def search_text_candidates(self, text: str, top_k: int = 5) -> list[Dict[str, Any]]:
+        """Search local passages without invoking an embedding provider."""
+        if self.canonical_store is None:
+            return []
+        return self._filter_query_matches(
+            self.canonical_store.search_passages(text, top_k)
+        )
+
     def search_canonical(self, text: str, top_k: int = 5) -> list[Dict[str, Any]]:
         if self.canonical_store is None:
             return []
@@ -1912,14 +1969,30 @@ class RAGService:
             return []
 
     def query(self, text: str, top_k: int = 5) -> list[Dict[str, Any]]:
+        try:
+            return self._query(text, top_k, chat=False)
+        except Exception as exc:
+            logger.warning("RAG query failed: %s", exc)
+            return []
+
+    def query_for_chat(self, text: str, top_k: int = 5) -> list[Dict[str, Any]]:
+        """Raise on a failed lookup so chat can distinguish an outage from no hits."""
+        token = _query_used_hash.set(False)
+        try:
+            return self._query(text, top_k, chat=True)
+        finally:
+            _query_used_hash.reset(token)
+
+    def _query(self, text: str, top_k: int, *, chat: bool) -> list[Dict[str, Any]]:
+        if top_k <= 0:
+            return []
         policy = privacy_policy.current_data_policy()
-        if (
+        canonical_only = (
             policy is not None
             and not policy.allow_remote_query
             and self._remote_retrieval()
-        ):
-            return self._filter_query_matches(self.search_canonical(text, top_k))
-        if self._remote_retrieval():
+        )
+        if not canonical_only and self._remote_retrieval():
             decision = privacy_filter_service.decide_sensitivity(
                 text, purpose="retrieval_query"
             )
@@ -1927,18 +2000,36 @@ class RAGService:
                 decision.applied_sensitivity in {"protected", "secret"}
                 or decision.status == "unavailable"
             ):
-                return self._filter_query_matches(self.search_canonical(text, top_k))
-        try:
-            raw_matches = self.backend.query(text, top_k)
-        except AttributeError:
-            logger.warning(
-                "RAG backend %s lacks query(); returning no matches",
-                type(self.backend).__name__,
-            )
-            return []
-        except Exception as exc:
-            logger.warning("RAG query failed: %s", exc)
-            return []
+                canonical_only = True
+        if canonical_only:
+            if chat:
+                if self.canonical_store is None:
+                    raise _VectorBackendError("Local knowledge search is unavailable")
+                matches = self.canonical_store.search(text, top_k=top_k)
+            else:
+                matches = self.search_canonical(text, top_k)
+            return self._filter_query_matches(matches)
+        hash_model = self.embedding_model.lower() in {"simple", "hash"}
+        candidate_count = (
+            max(top_k, min(64, top_k * 4)) if chat and hash_model else top_k
+        )
+        raw_matches = self.backend.query(text, candidate_count)
+        if chat and self.canonical_store is not None:
+            keys = [
+                memory_key_from_meta(item.get("metadata"))
+                if isinstance(item, dict)
+                else None
+                for item in raw_matches or []
+            ]
+            if any(keys):
+                states = current_source_states(
+                    getattr(self.canonical_store, "path", None), keys
+                )
+                raw_matches = [
+                    item
+                    for key, item in zip(keys, raw_matches)
+                    if states.get(key) in {None, "current"}
+                ]
         normalized: list[Dict[str, Any]] = []
         for item in raw_matches or []:
             if not isinstance(item, dict):
@@ -1987,6 +2078,14 @@ class RAGService:
                         )
                         merged_meta.update(trace_meta)
                         metadata = merged_meta
+            if chat and isinstance(metadata, dict):
+                # These describe the current lookup and cannot come from
+                # metadata supplied when a document was written.
+                metadata = {
+                    k: v
+                    for k, v in metadata.items()
+                    if k not in {"retrieved_via", "retrieval_methods"}
+                }
             normalized.append(
                 {
                     "id": item.get("id"),
@@ -1995,7 +2094,10 @@ class RAGService:
                     "score": item.get("score"),
                 }
             )
-        return self._filter_query_matches(normalized)
+        allowed = self._filter_query_matches(normalized)
+        if chat and (hash_model or _query_used_hash.get()):
+            return rank_lexical_candidates(text, allowed, top_k)
+        return allowed
 
     @staticmethod
     def _filter_query_matches(matches):

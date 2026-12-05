@@ -102,6 +102,7 @@ def apply_graph_payload(
     default_source_kind: Optional[str] = None,
     default_source_ref: Optional[str] = None,
     memory_key: Optional[str] = None,
+    saved_memory_revision: str | None = None,
 ) -> Dict[str, Any]:
     nodes = _dict_list(graph_nodes)
     claims = _dict_list(graph_claims)
@@ -173,8 +174,24 @@ def apply_graph_payload(
                     }
                 )
             metadata = _metadata(raw_claim.get("metadata"))
-            if memory_key and "memory_key" not in metadata:
+            source_kind = (
+                _text(raw_claim.get("source_kind") or default_source_kind) or None
+            )
+            source_ref = (
+                _text(raw_claim.get("source_ref") or default_source_ref) or None
+            )
+            if memory_key:
                 metadata["memory_key"] = memory_key
+                # An explicit file, URL or other provenance can describe the same
+                # evidence. Never interpret an untyped external ID as a memory key.
+                if raw_claim.get("source_kind") and source_kind != "memory":
+                    source_ref = _text(raw_claim.get("source_ref")) or None
+                elif raw_claim.get("source_ref") and source_ref != memory_key:
+                    if _text(raw_claim.get("source_kind")) == "memory":
+                        raise ValueError(
+                            "The claim's memory source_ref must match the saved memory key."
+                        )
+                    source_kind = None
             claim = graph_store.upsert_claim(
                 claim_id=_text(raw_claim.get("claim_id") or raw_claim.get("id"))
                 or None,
@@ -193,11 +210,12 @@ def apply_graph_payload(
                 valid_from=raw_claim.get("valid_from"),
                 valid_to=raw_claim.get("valid_to"),
                 occurred_at=raw_claim.get("occurred_at"),
-                source_kind=_text(raw_claim.get("source_kind") or default_source_kind)
-                or None,
-                source_ref=_text(raw_claim.get("source_ref") or default_source_ref)
-                or None,
+                source_kind=source_kind,
+                source_ref=source_ref,
                 metadata=metadata,
+                saved_memory_source=(memory_key, saved_memory_revision)
+                if memory_key
+                else None,
             )
             summary["claims"].append(claim["claim_id"])
             summary["claim_count"] += 1

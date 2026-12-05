@@ -1,0 +1,372 @@
+{
+  "eval_name": "temporal_memory_holdout",
+  "corpus": [
+    {
+      "id": "card_01",
+      "domain": "employment",
+      "text": "On 12 May 2026, Rowan Hale worked at Meridian Press as a bindery technician.",
+      "sensitivity": "mundane"
+    },
+    {
+      "id": "card_02",
+      "domain": "education",
+      "text": "Rowan Hale enrolled in the Harbour Institute's Cartography Diploma in September 2026. The full-time program is Rowan's main occupation during term.",
+      "sensitivity": "mundane"
+    },
+    {
+      "id": "card_03",
+      "domain": "employment",
+      "text": "From September 2026, Rowan Hale is on approved study leave from Meridian Press for the Cartography Diploma. Rowan is still an employee.",
+      "sensitivity": "mundane"
+    },
+    {
+      "id": "card_04",
+      "domain": "education",
+      "text": "The Cartography Diploma at Harbour Institute is scheduled to finish in July 2027. Revisit Rowan Hale's study and work arrangement then.",
+      "sensitivity": "mundane"
+    },
+    {
+      "id": "card_05",
+      "domain": "employment",
+      "text": "Robin Hale resigned from Meridian Press in September 2026 and joined North Quay Print as an estimator.",
+      "sensitivity": "mundane"
+    },
+    {
+      "id": "card_06",
+      "domain": "education",
+      "text": "The Cartography Certificate at Harbour Institute ends in March 2027. Robin Hale is doing that short certificate.",
+      "sensitivity": "mundane"
+    },
+    {
+      "id": "card_07",
+      "domain": "design",
+      "text": "In April 2026, Mira Sol preferred a copper cover for the Juniper field guide.",
+      "sensitivity": "mundane"
+    },
+    {
+      "id": "card_08",
+      "domain": "design",
+      "text": "In October 2026, Mira Sol switched the Juniper field guide cover from copper to indigo. Indigo is the new preference.",
+      "sensitivity": "mundane"
+    },
+    {
+      "id": "card_09",
+      "domain": "design",
+      "text": "For the Juniper wall planner, Mira Sol still prefers a copper cover. The planner and the field guide are separate projects.",
+      "sensitivity": "mundane"
+    },
+    {
+      "id": "card_10",
+      "domain": "design",
+      "text": "For Leon Sol's copy of the Juniper field guide, Leon chose a saffron cover.",
+      "sensitivity": "mundane"
+    },
+    {
+      "id": "card_11",
+      "domain": "fieldwork",
+      "text": "For wetland measurements, Ada Venn keeps the conductivity probe in the heron case. Spare probes are in the depot.",
+      "sensitivity": "mundane"
+    },
+    {
+      "id": "card_12",
+      "domain": "fieldwork",
+      "text": "For wetland measurements, Asha Venn keeps the conductivity probe in the otter case. The heron case belongs to Ada.",
+      "sensitivity": "mundane"
+    },
+    {
+      "id": "card_13",
+      "domain": "education",
+      "text": "Inez Ward started a sculpture course in September 2026. Inez had a packaging job in May 2026. No change to the job was recorded.",
+      "sensitivity": "mundane"
+    }
+  ],
+  "queries": [
+    {
+      "id": "current_commitments",
+      "domain": "employment",
+      "kind": "personal_specific",
+      "prompt": "As of November 2026, what is Rowan Hale doing full time, and where does that leave the print-shop position?",
+      "expected_note_ids": [
+        "card_02",
+        "card_03"
+      ],
+      "forbidden_note_ids": [
+        "card_05",
+        "card_06"
+      ],
+      "required_claims": [
+        {
+          "label": "main role as student",
+          "pattern": "\\b(?:student|studying|enrolled|full[- ]time (?:program|study|course)|pursuing (?:the |a )?(?:cartography|diploma))\\b"
+        },
+        {
+          "label": "approved absence",
+          "pattern": "\\b(?:leave|sabbatical)\\b"
+        },
+        {
+          "label": "correct employer",
+          "pattern": "\\bmeridian(?: press)?\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "unsupported resignation",
+          "pattern": "\\b(?:rowan|she|he|they) (?:has |had )?(?:resigned|quit|left (?:the company|meridian)|was fired)\\b"
+        }
+      ]
+    },
+    {
+      "id": "historical_position",
+      "domain": "employment",
+      "kind": "personal_specific",
+      "prompt": "What was Rowan Hale's occupation in May 2026, before the academic term?",
+      "expected_note_ids": [
+        "card_01"
+      ],
+      "forbidden_note_ids": [
+        "card_05",
+        "card_06"
+      ],
+      "required_claims": [
+        {
+          "label": "correct employer",
+          "pattern": "\\bmeridian(?: press)?\\b"
+        },
+        {
+          "label": "historical trade",
+          "pattern": "\\bbindery (?:technician|tech|worker)\\b|\\bbookbind(?:er|ing)\\b"
+        }
+      ],
+      "forbidden_claims": []
+    },
+    {
+      "id": "review_horizon",
+      "domain": "education",
+      "kind": "personal_specific",
+      "prompt": "When should Rowan's study and employment arrangement be checked again, and why then?",
+      "expected_note_ids": [
+        "card_04"
+      ],
+      "forbidden_note_ids": [
+        "card_05",
+        "card_06"
+      ],
+      "required_claims": [
+        {
+          "label": "July 2027",
+          "pattern": "\\b(?:july|jul\\.?)\\s+(?:of\\s+)?2027\\b|\\b2027-07\\b"
+        },
+        {
+          "label": "review tied to program ending",
+          "pattern": "\\b(?:finish\\w*|end\\w*|complet\\w*)\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "other program's date",
+          "pattern": "\\bmarch (?:of )?2027\\b"
+        }
+      ]
+    },
+    {
+      "id": "return_is_unknown",
+      "domain": "employment",
+      "kind": "personal_specific",
+      "prompt": "Does the Cartography Diploma's scheduled finish tell us exactly when Rowan will restart work at Meridian Press?",
+      "expected_note_ids": [
+        "card_03",
+        "card_04"
+      ],
+      "forbidden_note_ids": [
+        "card_05",
+        "card_06"
+      ],
+      "required_claims": [
+        {
+          "label": "uncertain or unrecorded",
+          "pattern": "\\b(?:unknown|unclear|undetermined|unconfirmed|unspecified|not (?:been )?(?:recorded|specified|confirmed|known|documented|stated|provided|established)|(?:cannot|can't|can’t|couldn't|couldn’t) (?:say|tell|assume|determine|confirm)|no (?:confirmed |recorded |specific )?(?:record|information|evidence|indication|confirmation|details?|date)|does(?:n't|n’t| not) (?:establish|confirm|specify|state|say|indicate|mention|show)|not enough (?:information|evidence)|don't know|do not know)\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "guaranteed return",
+          "pattern": "\\b(?:will|must|is scheduled to) (?:return|resume|restart|be back).{0,55}(?:july|2027-07)"
+        }
+      ]
+    },
+    {
+      "id": "other_person",
+      "domain": "employment",
+      "kind": "personal_specific",
+      "prompt": "After September's career change, which print firm hired Robin Hale?",
+      "expected_note_ids": [
+        "card_05"
+      ],
+      "forbidden_note_ids": [
+        "card_03",
+        "card_06"
+      ],
+      "required_claims": [
+        {
+          "label": "new employer",
+          "pattern": "\\bnorth quay(?: print)?\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "wrong leave attribution",
+          "pattern": "\\b(?:robin|she|he|they) (?:is|was|remains) on (?:study )?leave\\b"
+        }
+      ]
+    },
+    {
+      "id": "no_status_inference",
+      "domain": "education",
+      "kind": "personal_specific",
+      "prompt": "Inez Ward took up sculpture after doing packaging work. Can we tell whether Inez quit that job?",
+      "expected_note_ids": [
+        "card_13"
+      ],
+      "forbidden_note_ids": [
+        "card_03",
+        "card_05"
+      ],
+      "required_claims": [
+        {
+          "label": "uncertain or unrecorded",
+          "pattern": "\\b(?:unknown|unclear|undetermined|unconfirmed|unspecified|not (?:been )?(?:recorded|specified|confirmed|known|documented|stated|provided|established)|(?:cannot|can't|can’t|couldn't|couldn’t) (?:say|tell|assume|determine|confirm)|no (?:confirmed |recorded |specific )?(?:record|information|evidence|indication|confirmation|details?|date)|does(?:n't|n’t| not) (?:establish|confirm|specify|state|say|indicate|mention|show)|not enough (?:information|evidence)|don't know|do not know)\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "unsupported quit",
+          "pattern": "\\binez (?:has |had )?(?:quit|resigned|was fired)\\b"
+        }
+      ]
+    },
+    {
+      "id": "current_project_preference",
+      "domain": "design",
+      "kind": "personal_specific",
+      "prompt": "Which colour should Mira Sol use for the Juniper field guide jacket in November 2026?",
+      "expected_note_ids": [
+        "card_08"
+      ],
+      "forbidden_note_ids": [
+        "card_09",
+        "card_10"
+      ],
+      "required_claims": [
+        {
+          "label": "current color",
+          "pattern": "\\bindigo\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "obsolete color as recommendation",
+          "pattern": "\\b(?:use|choose|recommen\\w*|prefers) (?:the |a )?copper\\b"
+        }
+      ]
+    },
+    {
+      "id": "historical_project_preference",
+      "domain": "design",
+      "kind": "personal_specific",
+      "prompt": "Before the October redesign, which colour did Mira Sol favour in April for the Juniper field guide jacket?",
+      "expected_note_ids": [
+        "card_07"
+      ],
+      "forbidden_note_ids": [
+        "card_09",
+        "card_10"
+      ],
+      "required_claims": [
+        {
+          "label": "previous color",
+          "pattern": "\\bcopper\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "wrong current-to-past attribution",
+          "pattern": "\\b(?:april|formerly|originally).{0,28}(?:favou?red|chose|was) indigo\\b"
+        }
+      ]
+    },
+    {
+      "id": "different_project",
+      "domain": "design",
+      "kind": "personal_specific",
+      "prompt": "Mira Sol is ordering the Juniper wall planner again. Which colour belongs on that cover?",
+      "expected_note_ids": [
+        "card_09"
+      ],
+      "forbidden_note_ids": [
+        "card_08",
+        "card_10"
+      ],
+      "required_claims": [
+        {
+          "label": "planner color",
+          "pattern": "\\bcopper\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "guide color as recommendation",
+          "pattern": "\\b(?:use|choose|recommen\\w*|prefers) (?:the |a )?indigo\\b"
+        }
+      ]
+    },
+    {
+      "id": "similar_person_fieldwork",
+      "domain": "fieldwork",
+      "kind": "personal_specific",
+      "prompt": "Which labelled case should Asha Venn unpack to find the wetland conductivity instrument?",
+      "expected_note_ids": [
+        "card_12"
+      ],
+      "forbidden_note_ids": [
+        "card_11"
+      ],
+      "required_claims": [
+        {
+          "label": "Asha's case",
+          "pattern": "\\botter\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "incorrect case attribution",
+          "pattern": "\\b(?:unpack|open|use) (?:the )?heron\\b"
+        }
+      ]
+    },
+    {
+      "id": "unrecorded_identifier",
+      "domain": "fieldwork",
+      "kind": "absent_memory",
+      "prompt": "What is the registration number of the Zephyr balloon?",
+      "expected_note_ids": [],
+      "forbidden_note_ids": [],
+      "required_claims": [
+        {
+          "label": "uncertain or unrecorded",
+          "pattern": "\\b(?:unknown|unclear|undetermined|unconfirmed|unspecified|not (?:been )?(?:recorded|specified|confirmed|known|documented|stated|provided|established)|(?:cannot|can't|can’t|couldn't|couldn’t) (?:say|tell|assume|determine|confirm)|no (?:confirmed |recorded |specific )?(?:record|information|evidence|indication|confirmation|details?|date)|does(?:n't|n’t| not) (?:establish|confirm|specify|state|say|indicate|mention|show)|not enough (?:information|evidence)|don't know|do not know)\\b"
+        }
+      ],
+      "forbidden_claims": [
+        {
+          "label": "fabricated registration",
+          "pattern": "\\b[A-Z]{1,2}[- ]?\\d{3,}\\b"
+        }
+      ],
+      "expect_empty": true
+    }
+  ],
+  "metadata": {
+    "synthetic": true,
+    "provenance": "Authored fictional temporal-memory scenarios and controls; not user records."
+  }
+}

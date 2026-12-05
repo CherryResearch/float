@@ -9,8 +9,8 @@ import {
 const buildFallbackHeaders = (count) =>
   Array.from({ length: count }, (_, index) => `column ${index + 1}`);
 
-const CsvTablePreview = ({ text = "" }) => {
-  const preview = useMemo(() => parseCsvPreview(text), [text]);
+const CsvTablePreview = ({ text = "", delimiter }) => {
+  const preview = useMemo(() => parseCsvPreview(text, { delimiter }), [text, delimiter]);
   const [useFirstRowAsHeader, setUseFirstRowAsHeader] = useState(() =>
     shouldUseFirstRowAsHeader(preview.rows),
   );
@@ -20,8 +20,8 @@ const CsvTablePreview = ({ text = "" }) => {
   }, [preview.rows]);
 
   const previewColumns = useMemo(
-    () => Math.max(preview.totalColumns, ...preview.rows.map((row) => row.length), 0),
-    [preview.rows, preview.totalColumns],
+    () => Math.max(0, ...preview.rows.map((row) => row.length)),
+    [preview.rows],
   );
 
   const fallbackHeaders = useMemo(
@@ -76,7 +76,7 @@ const CsvTablePreview = ({ text = "" }) => {
         <div className="status-note">
           Preview limited to the first {preview.rows.length} row
           {preview.rows.length === 1 ? "" : "s"}
-          {preview.truncatedColumns ? ` and ${preview.rows[0]?.length || previewColumns} columns` : ""}.
+          {preview.truncatedColumns ? ` and ${previewColumns} column${previewColumns === 1 ? "" : "s"}` : ""}.
         </div>
       ) : null}
       <div className="doc-inspector-table-wrap">

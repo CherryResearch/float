@@ -27,25 +27,25 @@ class ProviderControlRequest(BaseModel):
     context_length: Optional[int] = None
 
 
-def create_provider_router(provider_manager: LocalProviderManager) -> APIRouter:
-    router = APIRouter()
-
-    def resolve_provider_for_request(
-        request: Request,
-        *,
-        requested_model: Optional[str] = None,
-        explicit_provider: Optional[str] = None,
-    ) -> Optional[str]:
-        cfg = (
-            request.app.state.config
-            if isinstance(request.app.state.config, dict)
-            else {}
-        )
+def resolve_provider_for_request(
+    request: Request,
+    *,
+    requested_model: Optional[str] = None,
+    explicit_provider: Optional[str] = None,
+) -> Optional[str]:
+    cfg = request.app.state.config
+    try:
         return effective_provider_for_runtime(
             cfg,
             requested_model=requested_model,
             explicit_provider=explicit_provider,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def create_provider_router(provider_manager: LocalProviderManager) -> APIRouter:
+    router = APIRouter()
 
     @router.get("/llm/provider/status")
     async def provider_status(
@@ -293,4 +293,8 @@ def create_provider_router(provider_manager: LocalProviderManager) -> APIRouter:
     return router
 
 
-__all__ = ["ProviderControlRequest", "create_provider_router"]
+__all__ = [
+    "ProviderControlRequest",
+    "create_provider_router",
+    "resolve_provider_for_request",
+]

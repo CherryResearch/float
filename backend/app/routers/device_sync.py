@@ -61,8 +61,10 @@ from app.utils.sync_plan_receipt import (
     issue_sync_plan_receipt,
 )
 from app.utils.sync_review_store import create_review as create_sync_review
+from app.utils.sync_review_store import dismiss_reviews as dismiss_sync_reviews
 from app.utils.sync_review_store import get_review as get_sync_review
 from app.utils.sync_review_store import list_reviews as list_sync_reviews
+from app.utils.sync_review_store import review_is_pending
 from app.utils.sync_review_store import update_review as update_sync_review
 from app.utils.sync_store import cancel_operation as sync_cancel_operation
 from app.utils.sync_store import finish_operation as sync_finish_operation
@@ -1111,25 +1113,25 @@ def _sync_review_summary(review: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _sync_reviews_snapshot(
-    *, pending_limit: int = 12, recent_limit: int = 8
+    *, pending_limit: int = 6, recent_limit: int = 6
 ) -> Dict[str, Any]:
-    pending = [
-        _sync_review_summary(review)
-        for review in list_sync_reviews(status="pending", limit=pending_limit)
+    pending = []
+    decisions = []
+    for review in list_sync_reviews():
+        if review_is_pending(review):
+            pending.append(review)
+        else:
+            decisions.append(review)
+    inbox = [
+        review
+        for review in decisions
+        if review.get("id") and not review.get("inbox_dismissed")
     ]
-    recent_source_limit = max(pending_limit + recent_limit, recent_limit * 4, 16)
-    recent = [
-        _sync_review_summary(review)
-        for review in list_sync_reviews(limit=recent_source_limit)
-        if str(review.get("status") or "").strip().lower() != "pending"
-    ][:recent_limit]
     return {
-        "pending": pending,
-        "recent": recent,
-        "counts": {
-            "pending": len(pending),
-            "recent": len(recent),
-        },
+        "pending": [_sync_review_summary(r) for r in pending[:pending_limit]],
+        "recent": [_sync_review_summary(r) for r in decisions[:recent_limit]],
+        "inbox_recent": [_sync_review_summary(r) for r in inbox[:recent_limit]],
+        "inbox_recent_ids": [review["id"] for review in inbox],
     }
 
 
@@ -3455,15 +3457,12 @@ async def sync_overview(request: Request):
         "workspaces": workspace_state,
         "inbound_devices": trusted_devices,
         "legacy_inbound_devices": legacy_inbound_devices,
-        "sync_reviews": {
-            "pending": sync_reviews["pending"],
-            "recent": sync_reviews["recent"],
-        },
+        "sync_reviews": sync_reviews,
         "device_counts": {
             "paired": len(saved_peers),
             "trusted": len(trusted_devices),
             "legacy": len(legacy_inbound_devices),
-            "pending_push_reviews": sync_reviews["counts"]["pending"],
+            "pending_push_reviews": len(sync_reviews["pending"]),
         },
     }
 
@@ -3572,6 +3571,19 @@ async def sync_ingest(request: Request, payload: SyncIngestRequest):
 
 class SyncReviewDecisionPayload(BaseModel):
     note: Optional[str] = None
+
+
+class SyncReviewDismissPayload(BaseModel):
+    review_ids: List[str]
+
+
+@router.post("/sync/reviews/dismiss")
+async def sync_review_dismiss(payload: SyncReviewDismissPayload):
+    dismissed_count = dismiss_sync_reviews(payload.review_ids)
+    return {
+        "dismissed_count": dismissed_count,
+        "sync_reviews": _sync_reviews_snapshot(),
+    }
 
 
 @router.post("/sync/reviews/{review_id}/approve")

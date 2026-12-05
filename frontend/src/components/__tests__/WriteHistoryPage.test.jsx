@@ -11,6 +11,16 @@ describe("WriteHistoryPage", () => {
     vi.restoreAllMocks();
   });
 
+  it("opens the Memory review queue from a waiting consolidation receipt", async () => {
+    vi.spyOn(axios, "get").mockResolvedValue({ data: {
+      runs: [{ id: "memory-check", source: "memory", status: "awaiting_review" }], count: 1,
+    } });
+    render(<MemoryRouter><WriteHistoryPage /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole("tab", { name: "Needs review (1)" }));
+    expect(screen.getByRole("link", { name: "Review memory suggestions" }))
+      .toHaveAttribute("href", "/knowledge?tab=memory&review=consolidation");
+  });
+
   it.each(["success", "failure"])("ignores a stale list %s after changing jobs", async (outcome) => {
     let resolveOld;
     let rejectOld;
@@ -403,7 +413,7 @@ describe("WriteHistoryPage", () => {
       );
     });
     expect(
-      await screen.findByText(/no work needs authorization or effect confirmation/i),
+      await screen.findByText(/no runs are waiting for your review/i),
     ).toBeInTheDocument();
     expect(get).toHaveBeenCalledTimes(2);
   });

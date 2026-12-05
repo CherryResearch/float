@@ -49,6 +49,76 @@ def media_client(tmp_path, monkeypatch):
     return TestClient(app)
 
 
+def test_plain_chat_recall_returns_decodable_saved_image(
+    media_client, tmp_path, monkeypatch
+):
+    from app import tools
+    from app.services.rag_service import _InMemoryBackend
+    from app.tests.test_auto_recall_quality import (
+        build_recall_runtime,
+        invoke_chat_recall,
+    )
+
+    client, manager, text_index, _ = build_recall_runtime(monkeypatch, tmp_path)
+    tools.register_builtin_tools(manager)
+    image_bytes = _real_image_bytes()
+    uploaded = media_client.post(
+        "/api/attachments/upload",
+        files={"file": ("workshop-logo.png", image_bytes, "image/png")},
+    )
+    uploaded.raise_for_status()
+    content_hash = hashlib.sha256(image_bytes).hexdigest()
+    assert uploaded.json()["content_hash"] == content_hash
+    queries = []
+
+    def encode_question(text):
+        queries.append(text)
+        return [1.0, 0.0]
+
+    # A fixed vector isolates the retrieval and attachment transport from model inference.
+    clip_index = _InMemoryBackend("clip-question", encode_question)
+    clip_index.add_text(
+        "Workshop logo",
+        f"image:{content_hash}",
+        {
+            "__embedding": [1.0, 0.0],
+            "content_hash": content_hash,
+            "content_type": "image/png",
+            "filename": "workshop-logo.png",
+            "source": f"image:{content_hash}",
+            "sensitivity": "mundane",
+        },
+    )
+    monkeypatch.setattr(
+        tools.memory, "get_clip_rag_service", lambda **kwargs: clip_index
+    )
+    monkeypatch.setattr(tools.memory, "get_rag_service", lambda **kwargs: text_index)
+    question = "Find my saved photo of the workshop."
+    proposed, data = invoke_chat_recall(
+        client, monkeypatch, "photo", question, {"query": question}
+    )
+    assert (
+        proposed["args"]["query"] == question
+        and "include_images" not in proposed["args"]
+    )
+    (attachment,) = data["image_attachments"]
+    assert attachment["content_hash"] == content_hash and queries == [question]
+    retrieved = client.get(attachment["url"])
+    retrieved.raise_for_status()
+    assert retrieved.content == image_bytes
+    with Image.open(io.BytesIO(retrieved.content)) as image:
+        image.load()
+        assert min(image.size) >= 64
+
+    for session, text, args in (
+        ("fact", "When is the workshop?", {}),
+        ("explicit-opt-out", question, {"include_images": False}),
+        ("text-mode", question, {"mode": "canonical"}),
+    ):
+        invoke_chat_recall(client, monkeypatch, session, text, {"query": text, **args})
+    assert queries == [question]
+
+
 def _real_image_bytes() -> bytes:
     image_path = BACKEND_ROOT.parent / "docs" / "resources" / "floatlogo.png"
     image_bytes = image_path.read_bytes()
@@ -76,6 +146,52 @@ def _upload_image(
     )
     assert response.status_code == 200, response.json()
     return response.json()
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "prior_origin", "expected"),
+    [
+        ("upload", None, "upload"),
+        ("upload", "captured", "captured"),
+        ("upload", "download", "download"),
+        ("caption-image", None, None),
+    ],
+)
+def test_image_origin_survives_caption_index_refresh(
+    media_client, monkeypatch, endpoint, prior_origin, expected
+):
+    image = _real_image_bytes()
+    content_hash = hashlib.sha256(image).hexdigest()
+    if prior_origin:
+        routes._write_attachment_meta(content_hash, {"origin": prior_origin})
+    indexed = []
+
+    class Index:
+        def ingest_text(self, text, metadata):
+            indexed.append((metadata["kind"], metadata.get("origin")))
+            return metadata["kind"]
+
+    monkeypatch.setattr(routes, "_get_rag_service", Index)
+    monkeypatch.setattr(routes, "_get_clip_rag_service", lambda **_: Index())
+    monkeypatch.setattr(
+        clip_embeddings, "embed_clip_image_bytes", lambda *_args, **_kwargs: [1.0]
+    )
+    monkeypatch.setattr(
+        routes,
+        "_generate_image_caption",
+        lambda *_args, **_kwargs: ("A logo on a colored background.", False, "fixture"),
+    )
+    response = media_client.post(
+        f"/knowledge/{endpoint}", files={"file": ("logo.png", image, "image/png")}
+    )
+    assert response.status_code == 200, response.text
+    refreshed = media_client.post(
+        "/attachments/rag/rehydrate", json={"content_hashes": [content_hash]}
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["reindexed"] == 1
+    assert indexed == [("image_caption", expected), ("image_embedding", expected)] * 2
+    assert routes._read_attachment_meta(content_hash).get("origin") == expected
 
 
 def test_capture_promote_tool_uses_shared_caption_and_index_lifecycle(

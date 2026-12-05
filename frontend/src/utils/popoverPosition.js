@@ -6,7 +6,7 @@ export const resolveAnchoredPopoverPosition = ({
   viewport,
   margin = 12,
   gap = 10,
-  maxWidth = 460,
+  maxWidth = popoverRect?.width || 460,
   align = "end",
 }) => {
   const viewportLeft = Number(viewport?.left) || 0;

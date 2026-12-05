@@ -76,10 +76,26 @@ def reflect(
         event_id=event_text,
         metadata={"created_by": "tool", "user": user},
     )
-    result: Dict[str, Any] = {"status": "created", "task": task}
+    result: Dict[str, Any] = {
+        "status": "created",
+        "task": task,
+        "message": "Created a reflection task. No reflection pass has run.",
+    }
     if run_now_flag:
-        result["run"] = _service().run_task(str(task["id"]), force=True)
-        result["status"] = "ran"
+        run = _service().run_task(str(task["id"]), force=True)
+        result.update(
+            run=run,
+            status=run["status"],
+            task=run.get("task", task),
+        )
+        if run.get("status") == "ran":
+            result["message"] = "Completed one reflection pass."
+        else:
+            result["message"] = "No reflection pass completed."
+            if run.get("error"):
+                result["error"] = run["error"]
+            if run.get("reason"):
+                result["reason"] = run["reason"]
     return result
 
 

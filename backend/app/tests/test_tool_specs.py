@@ -4,6 +4,62 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 
+def test_recall_approval_settings_restore_and_preserve_deliberate_choices(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from app.utils import user_settings
+
+    settings_path = tmp_path / "user-settings.json"
+    monkeypatch.setattr(user_settings, "USER_SETTINGS_PATH", settings_path)
+    from app.main import app
+
+    client = TestClient(app)
+
+    def prefs():
+        response = client.get("/api/user-settings")
+        response.raise_for_status()
+        return response.json()
+
+    assert prefs()["recall_requires_approval"] is False
+    assert not user_settings.recall_global_review_is_explicit(
+        user_settings.load_settings()
+    )
+    client.post(
+        "/api/user-settings", json={**prefs(), "theme": "dark"}
+    ).raise_for_status()
+    assert not user_settings.recall_global_review_is_explicit(
+        user_settings.load_settings()
+    )
+    user_settings.save_settings(user_settings.load_settings())
+    assert not user_settings.recall_global_review_is_explicit(
+        user_settings.load_settings()
+    )
+
+    settings_path.write_text(
+        json.dumps(
+            {
+                "approval_level": "all",
+                "tool_policies": {"recall": {"approval": "high", "workflow": "text"}},
+            }
+        )
+    )
+    assert prefs()["recall_requires_approval"] is True
+    assert user_settings.recall_global_review_is_explicit(user_settings.load_settings())
+    for checked in (False, True, False):
+        client.post(
+            "/api/user-settings", json={"recall_requires_approval": checked}
+        ).raise_for_status()
+        assert prefs()["recall_requires_approval"] is checked
+    assert prefs()["tool_policies"]["recall"]["workflow"] == "text"
+    assert user_settings.recall_global_review_is_explicit(user_settings.load_settings())
+
+    settings_path.write_text("{}")
+    client.post("/api/user-settings", json={"approval_level": "all"}).raise_for_status()
+    assert user_settings.recall_global_review_is_explicit(user_settings.load_settings())
+
+
 def test_tool_specs_endpoint_returns_schemas(tmp_path, monkeypatch):
     backend_dir = Path(__file__).resolve().parents[2]
     if str(backend_dir) not in sys.path:

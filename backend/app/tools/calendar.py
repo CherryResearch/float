@@ -11,7 +11,11 @@ from app.schemas import CalendarEvent
 from app.services.calendar_jobs import merge_external_calendar_update
 from app.services.rag_provider import ingest_calendar_event
 from app.utils import calendar_store, verify_signature
-from app.utils.time_resolution import resolve_temporal_value, resolve_timezone_name
+from app.utils.time_resolution import (
+    normalize_timezone_name,
+    resolve_temporal_value,
+    resolve_timezone_name,
+)
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _ACTION_KIND_ALIASES = {
@@ -80,7 +84,8 @@ def _coerce_timestamp(
     timezone_name: Optional[str] = None,
     grounded_at: Any = None,
 ) -> Optional[float]:
-    if isinstance(value, dict) and not isinstance(value, list):
+    if isinstance(value, dict):
+        timezone_name = _extract_time_payload_timezone(value) or timezone_name
         direct_value = (
             value.get("value")
             or value.get("datetime")
@@ -90,24 +95,18 @@ def _coerce_timestamp(
             or value.get("iso")
         )
         if direct_value not in (None, ""):
-            resolved_timezone = resolve_timezone_name(
-                value.get("timezone") or timezone_name
-            )
             return _coerce_timestamp(
                 direct_value,
-                timezone_name=resolved_timezone,
+                timezone_name=timezone_name,
                 grounded_at=grounded_at,
             )
         date_value = value.get("date")
         time_value = value.get("time")
         if date_value not in (None, "") and time_value not in (None, ""):
-            resolved_timezone = resolve_timezone_name(
-                value.get("timezone") or timezone_name
-            )
             combined = f"{date_value} {time_value}"
             return _coerce_timestamp(
                 combined,
-                timezone_name=resolved_timezone,
+                timezone_name=timezone_name,
                 grounded_at=grounded_at,
             )
     resolved = resolve_temporal_value(
@@ -153,12 +152,12 @@ def _coerce_duration_minutes(value: Any) -> Optional[int]:
 
 def _extract_time_payload_timezone(*values: Any) -> Optional[str]:
     for value in values:
-        if not isinstance(value, dict) or isinstance(value, list):
+        if not isinstance(value, dict):
             continue
         raw_timezone = (
             value.get("timezone") or value.get("tz") or value.get("time_zone")
         )
-        normalized = resolve_timezone_name(raw_timezone, fallback_to_user=False)
+        normalized = normalize_timezone_name(raw_timezone)
         if normalized:
             return normalized
     return None

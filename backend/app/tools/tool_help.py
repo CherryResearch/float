@@ -11,7 +11,7 @@ from difflib import get_close_matches
 from typing import Any, Dict, List
 
 from app.tool_catalog import get_tool_catalog_entry
-from app.tool_specs import BUILTIN_TOOL_SPECS
+from app.tool_specs import BUILTIN_TOOL_SPECS, MODEL_RECALL_SPEC
 from app.utils import user_settings, verify_signature
 from app.workflow_profiles import (
     normalize_module_id,
@@ -50,6 +50,7 @@ _DISCOVERY_OVERFLOW_PRIORITY = [
     *_DEFAULT_DISCOVERY_PRIORITY,
 ]
 _DEFAULT_HELP_HIDDEN_NAMES = {
+    "search_memory_history",
     "tool_help",
     "read_capability_docs",
     "memory.save",
@@ -76,6 +77,7 @@ _DEFAULT_HELP_HIDDEN_NAMES = {
     "capture.delete",
 }
 _FAMILY_HELP_HIDDEN_NAMES = {
+    "search_memory_history",
     "tool_help",
     "memory.save",
     "create_event",
@@ -209,6 +211,27 @@ _TOOL_FAMILY_ALIASES: Dict[str, tuple[str, ...]] = {
     "workspace": ("files",),
     "workspaces": ("files",),
 }
+
+_LEAVE_NOTE = {
+    "key": "job-leave-sept",
+    "value": "As of September 2026, Kai is on leave from XYZ to attend UBC MDS.",
+}
+_LEAVE_NODES = [
+    {"ref": "person", "node_type": "person", "canonical_name": "Kai"},
+    {"ref": "employer", "node_type": "organization", "canonical_name": "XYZ"},
+]
+_LEAVE_CLAIMS = [
+    {
+        "claim_id": "job-leave-sept.employment",
+        "predicate": "Employment",
+        "roles": [
+            {"role_name": "person", "node_ref": "person"},
+            {"role_name": "employer", "node_ref": "employer"},
+            {"role_name": "employment_state", "value": "On leave"},
+            {"role_name": "observed_month", "value": "2026-09"},
+        ],
+    }
+]
 
 _TOOL_NOTES: Dict[str, Dict[str, Any]] = {
     "help": {
@@ -519,39 +542,72 @@ _TOOL_NOTES: Dict[str, Dict[str, Any]] = {
     },
     "remember": {
         "notes": [
-            "Stores memory entries with optional sensitivity and importance controls.",
-            "Writes the exact value into the durable memory store and keeps a canonical retrieval record in SQLite.",
-            "Safe text values are mirrored into vector snippets by default; protected/secret values are not mirrored unless explicitly requested.",
-            "When the user does not supply a key, infer a short stable snake_case key from the memory content and intent.",
+            "Choose a short, stable canonical key. Before a correction, reopen that key with recall and check the wording. Give a later observation its own key.",
+            "A plain note needs only key and value. When the wording supports a relationship, the same call can include graph_nodes and graph_claims. Float links the claim to the saved source.",
+            "Start with the relationship and its participants. Reuse an existing predicate when it fits. Add a named literal role for a changing detail, such as employment_state on Employment.",
+            "Check the reported claim count and errors before reporting that a relationship was saved. An already saved note can be linked later through graph.update.",
+            "Check memories proposes supported changes for user review. A plain note can remain unlinked.",
         ],
         "safety": [
             "Do not store secrets in plain text unless explicitly requested.",
+            "Vector indexing is off by default for protected and secret memories.",
         ],
         "examples": [
-            {"key": "project_status", "value": "MVP ready", "sensitivity": "personal"},
-            {"key": "tea_party_menu", "value": {"tea": "oolong", "dessert": "scones"}},
+            _LEAVE_NOTE,
+            {**_LEAVE_NOTE, "graph_nodes": _LEAVE_NODES, "graph_claims": _LEAVE_CLAIMS},
+        ],
+    },
+    "graph.update": {
+        "notes": [
+            "When linking later, call recall with the saved key and mode=exact. Check that the current wording supports the claim.",
+            "Set source_kind to memory and source_ref to the saved key string. Link participants through the claim roles. Use node_id for an existing graph node or node_ref for a node declared in this call.",
+            "For a change to the same relationship, reuse its predicate and participant IDs. Employment can carry employment_state values such as Active, On leave, or Ended. The claim's top-level status tracks its own lifecycle.",
+            "Record a start date only when the source gives one. An observation made in September can have observed_month=2026-09. Record an opinion separately when the wording identifies whose opinion it is.",
+            "Give each observation's claim a stable claim_id. After a partial write, inspect graph_update.errors and retry only the missing claim with that ID and source.",
+        ],
+        "examples": [
+            {
+                "source_kind": "memory",
+                "source_ref": _LEAVE_NOTE["key"],
+                "nodes": _LEAVE_NODES,
+                "claims": _LEAVE_CLAIMS,
+            }
+        ],
+    },
+    "graph.query": {
+        "notes": [
+            "Inspect explicit claims using an exact predicate, node ID, or participant role and node ID. Preserve predicate spelling and case. To see a qualifier such as employment_state, read its literal value in the returned roles.",
+            "To follow another relationship, pass a returned participant's node_id in the next graph.query.",
+            "To see which claims a recalled note supports, pass its source_ref.key as memory_key. This owner-local lookup checks the current source revision before returning claims.",
+            "For a claim with source_kind=memory, put memory_key: followed by its source_ref string in the recall query. Check the current wording before citing it. For earlier wording, pass the full question to recall.",
+            "A current query can return multiple active dated claims. Check their source wording and dates before describing a change. Reviewed memory decisions can affect recall independently.",
+        ],
+        "examples": [
+            {"predicate": "Employment", "limit": 5},
+            {"memory_key": "job-leave-sept"},
         ],
     },
     "recall": {
         "notes": [
-            "Tries exact key lookup first unless `mode=vector`, then falls back to bounded hybrid search.",
-            "Hybrid mode searches both the canonical SQLite store and vector snippets; use `mode=canonical`, `vector`, `memory`, or `clip` to force one path.",
-            "Supports safer external export mode via `for_external`.",
-            "Set `include_images=true` to query the local CLIP image index and return image attachments that later chat turns can reuse.",
-        ],
-        "safety": [
-            "Secret values are never returned for external use.",
+            "Pass the full question in query. Hybrid search checks saved memories and documents. Ask to find a saved photo to include matching images.",
+            "To reopen an exact source, prefix its returned key with memory_key: or its document ID with knowledge_id:.",
+            "For earlier wording, pass the full question. In an owner-local chat, Float can search private history under the same recall approval setting.",
         ],
         "examples": [
-            {"key": "project_status"},
-            {"key": "blue shirt", "mode": "hybrid", "top_k": 3},
-            {
-                "key": "cats from this week",
-                "mode": "clip",
-                "include_images": True,
-                "image_top_k": 2,
-            },
-            {"for_external": True, "allow_protected": False},
+            {"query": "What did we decide about the project?"},
+            {"query": "Find my saved photo of the workshop."},
+            {"query": "memory_key:project-status"},
+            {"query": "knowledge_id:project-notes"},
+        ],
+    },
+    "search_memory_history": {
+        "notes": [
+            "Start with the source_ref from recall. A key alone can find its reviewed predecessors.",
+            "A query matches a literal phrase. Each history result returns an exact source_ref you can use for a directed follow-up.",
+        ],
+        "examples": [
+            {"key": "employment-fall"},
+            {"key": "employment-spring", "version_id": 12},
         ],
     },
     "write_file": {
@@ -628,7 +684,9 @@ _TOOL_NOTES: Dict[str, Dict[str, Any]] = {
     "read_file": {
         "notes": [
             "Use `list_dir` first when the exact path is uncertain.",
-            "Reads are windowed by `start_line`, `line_count`, and `max_chars` so large files can be paged safely.",
+            "Pass a file entry's `read_path` from `list_dir` directly to `read_file`; the scoped display `path` may omit the workspace prefix.",
+            "Recall source labels such as `Peer/workspace/note.md` can refer to synced knowledge without a matching local file. Reopen `source_ref.key` with `recall(query='memory_key:<key>')` or `source_ref.knowledge_id` with `recall(query='knowledge_id:<id>')`.",
+            "Reads use `start_line`, `line_count`, and `max_chars`. Follow the returned `next_call` to continue a large file, including `start_column` when a long line spans multiple reads.",
             "Paths are resolved under the managed `data/` root, so prefer `workspace/...` or `data/workspace/...` for workspace files.",
             "For CSV or log analysis, inspect the header and a small early slice before requesting later chunks.",
         ],
@@ -649,13 +707,18 @@ _TOOL_NOTES: Dict[str, Dict[str, Any]] = {
     "list_dir": {
         "notes": [
             "Lists directories and files inside Float's managed data roots without reading file contents.",
-            "Use `workspace_only=true` when you only need the writable workspace view.",
+            "Use `name_contains` to find a filename fragment, with `recursive=true` for subfolders. Follow `next_call` for another page instead of repeating the same listing.",
+            "Use `path='.'` for Float's data root; `/` refers to the host filesystem root and is outside this sandbox.",
+            "Use `workspace_only=true` for tool-written scratch notes under `data/workspace`, also shown in Documents' Workspace folder.",
+            "The separate `files/workspace` path holds default document-ingest and named-workspace folders; list it with `workspace_only=false`. Themes are display settings.",
+            "Use a returned file's `read_path` with `read_file`. Reopen saved memory or knowledge references through `recall`, rather than inventing a filesystem path from their source labels.",
         ],
         "safety": [
             "Prefer narrow paths and modest `max_entries` limits to keep results readable.",
         ],
         "examples": [
             {"path": ".", "workspace_only": True},
+            {"path": "files/workspace", "workspace_only": False},
             {"path": "files/uploads", "recursive": True, "max_entries": 25},
         ],
     },
@@ -1062,7 +1125,7 @@ def _build_tool_entry(
     detail: str,
     include_schema: bool,
 ) -> Dict[str, Any]:
-    spec = BUILTIN_TOOL_SPECS.get(name) or {}
+    spec = MODEL_RECALL_SPEC if name == "recall" else BUILTIN_TOOL_SPECS.get(name) or {}
     catalog = get_tool_catalog_entry(name)
     params = spec.get("parameters") if isinstance(spec, dict) else {}
     if not isinstance(params, dict):
@@ -1622,6 +1685,8 @@ def tool_info(
     entry = dict(get_tool_catalog_entry(requested_name))
     if not include_schema_flag:
         entry.pop("input_schema", None)
+    elif requested_name == "recall":
+        entry["input_schema"] = MODEL_RECALL_SPEC["parameters"]
     if recovery_line:
         entry["failed_call"] = recovery_line
     return entry

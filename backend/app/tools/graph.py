@@ -66,6 +66,7 @@ def query_graph(
     known_at: Optional[float] | object = _DEFAULT,
     limit: int | object = _DEFAULT,
     *,
+    memory_key: str | object = _DEFAULT,
     user: str,
     signature: str,
 ) -> Dict[str, Any]:
@@ -74,6 +75,7 @@ def query_graph(
         key: value
         for key, value in {
             "mode": mode,
+            "memory_key": memory_key,
             "node_id": node_id,
             "predicate": predicate,
             "role_nodes": role_nodes,
@@ -93,6 +95,13 @@ def query_graph(
             "graph.query is local-only: sensitivity inheritance is not enforced; "
             "an explicit local data-policy destination is required"
         )
+    if memory_key is not _DEFAULT:
+        from app.tools.memory import owner_reviewed_recall_active
+
+        if not owner_reviewed_recall_active():
+            raise PermissionError(
+                "Looking up a memory's graph claims requires its local owner."
+            )
     return {"status": "ok", **_store().query_claims(**payload)}
 
 

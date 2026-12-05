@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -62,6 +64,35 @@ def _snapshot(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     return snapshot
+
+
+def _directory_link(path: Path, destination: Path) -> None:
+    try:
+        path.symlink_to(destination, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        # Directory junctions do not require Windows symlink privileges.
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(path), str(destination)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+
+def _refresh_snapshot_digest(snapshot: Path) -> None:
+    receipt_path = snapshot / create_release_snapshot.BUILD_RECEIPT_NAME
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    files = [
+        path.relative_to(snapshot).as_posix()
+        for path in snapshot.rglob("*")
+        if path.is_file() and path != receipt_path
+    ]
+    receipt["snapshot_digest"] = deploy_release_snapshot._snapshot_digest(
+        snapshot, files
+    )
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
 
 
 def test_deploy_snapshot_preserves_runtime_and_prunes_bootstrap_stale_file(tmp_path):
@@ -136,10 +167,18 @@ def test_deploy_snapshot_uses_installed_manifest_for_later_stale_cleanup(tmp_pat
     assert (target / "README.md").read_text(encoding="utf-8") == "unmanaged\n"
 
 
-def test_deploy_snapshot_prunes_explicitly_retired_shipped_path(tmp_path):
+@pytest.mark.parametrize(
+    "retired_relative",
+    [
+        "backend/app/services/tests/test_threads_embedding_bakeoff_eval.py",
+        "backend/app/tests/test_tool_confusion_api_eval.py",
+    ],
+)
+def test_deploy_snapshot_prunes_explicitly_retired_shipped_path(
+    tmp_path, retired_relative
+):
     snapshot = _snapshot(tmp_path)
     target = tmp_path / "target"
-    retired_relative = next(iter(deploy_release_snapshot.RETIRED_SHIPPED_PATHS))
     retired = target / retired_relative
     retired.parent.mkdir(parents=True)
     retired.write_text("internal eval\n", encoding="utf-8")
@@ -166,9 +205,21 @@ def test_deploy_snapshot_prunes_explicitly_retired_shipped_path(tmp_path):
     assert not retired.exists()
 
 
-def test_deploy_snapshot_rejects_non_shipped_paths(tmp_path):
+@pytest.mark.parametrize(
+    "unsafe_relative",
+    [
+        ".env",
+        "backend/Logs/private.log",
+        "backend/Conversations/private.json",
+        "frontend/Node_Modules/runtime/package.json",
+        "backend/user_settings.json:stream",
+    ],
+)
+def test_deploy_snapshot_rejects_non_shipped_paths(tmp_path, unsafe_relative):
     snapshot = _snapshot(tmp_path)
-    (snapshot / ".env").write_text("SECRET=bad\n", encoding="utf-8")
+    unsafe_path = snapshot / unsafe_relative
+    unsafe_path.parent.mkdir(parents=True, exist_ok=True)
+    unsafe_path.write_text("SECRET=bad\n", encoding="utf-8")
     target = tmp_path / "target"
     target.mkdir()
 
@@ -192,6 +243,12 @@ def test_deploy_snapshot_rejects_non_shipped_paths(tmp_path):
         "models/local-model.bin",
         "node_modules/runtime/package.json",
         "user_settings.json",
+        "unmanaged/private.txt",
+        "backend/app/tests/test_tool_confusion_api_eval.py.backup",
+        "backend/Logs/private.log",
+        "backend/Conversations/private.json",
+        "frontend/Node_Modules/runtime/package.json",
+        "backend/user_settings.json:stream",
     ],
 )
 def test_deploy_snapshot_rejects_runtime_paths_in_installed_manifest(
@@ -222,3 +279,147 @@ def test_deploy_snapshot_rejects_runtime_paths_in_installed_manifest(
         )
 
     assert protected.read_text(encoding="utf-8") == "preserved\n"
+
+
+def test_deploy_plan_rejects_shipped_directory_redirected_to_runtime(tmp_path):
+    snapshot = _snapshot(tmp_path)
+    target = tmp_path / "target"
+    runtime = target / "data"
+    runtime.mkdir(parents=True)
+    protected = runtime / "main.py"
+    protected.write_text("preserved\n", encoding="utf-8")
+    _directory_link(target / "backend", runtime)
+
+    with pytest.raises(ValueError, match="linked/reparse"):
+        deploy_release_snapshot.build_deployment_plan(snapshot=snapshot, target=target)
+
+    assert protected.read_text(encoding="utf-8") == "preserved\n"
+    assert not (target / create_release_snapshot.BUILD_RECEIPT_NAME).exists()
+
+
+def test_deploy_plan_rejects_stale_path_redirected_to_runtime(tmp_path):
+    snapshot = _snapshot(tmp_path)
+    target = tmp_path / "target"
+    (target / "backend").mkdir(parents=True)
+    runtime = target / "data"
+    runtime.mkdir()
+    protected = runtime / "private.txt"
+    protected.write_text("preserved\n", encoding="utf-8")
+    _directory_link(target / "backend" / "old", runtime)
+    (target / create_release_snapshot.DEPLOYMENT_MANIFEST_NAME).write_text(
+        json.dumps({"installed_files": ["backend/old/private.txt"]}), encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="linked/reparse"):
+        deploy_release_snapshot.build_deployment_plan(snapshot=snapshot, target=target)
+
+    assert protected.read_text(encoding="utf-8") == "preserved\n"
+
+
+@pytest.mark.parametrize("bootstrap_prune", [False, True])
+def test_snapshot_inspection_rejects_linked_source_before_traversal(
+    tmp_path, bootstrap_prune
+):
+    snapshot = _snapshot(tmp_path)
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "private.txt").write_text("preserved\n", encoding="utf-8")
+    _directory_link(snapshot / "backend" / "linked", private)
+    target = tmp_path / "target"
+    target.mkdir()
+
+    with pytest.raises(ValueError, match="linked/reparse"):
+        deploy_release_snapshot.build_deployment_plan(
+            snapshot=snapshot, target=target, bootstrap_prune=bootstrap_prune
+        )
+
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.parametrize("redirect_stale", [False, True])
+def test_apply_rechecks_all_paths_before_first_write(
+    tmp_path, monkeypatch, redirect_stale
+):
+    snapshot = _snapshot(tmp_path)
+    target = tmp_path / "target"
+    (target / "backend").mkdir(parents=True)
+    previous_main = target / "backend" / "main.py"
+    previous_main.write_text("old main\n", encoding="utf-8")
+    relative = "backend/late/private.txt"
+    if redirect_stale:
+        (target / create_release_snapshot.DEPLOYMENT_MANIFEST_NAME).write_text(
+            json.dumps({"installed_files": [relative]}), encoding="utf-8"
+        )
+    else:
+        source = snapshot / relative
+        source.parent.mkdir()
+        source.write_text("new shipped text\n", encoding="utf-8")
+        _refresh_snapshot_digest(snapshot)
+    plan = deploy_release_snapshot.build_deployment_plan(
+        snapshot=snapshot, target=target
+    )
+    runtime = target / "data"
+    runtime.mkdir()
+    protected = runtime / "private.txt"
+    protected.write_text("preserved\n", encoding="utf-8")
+    _directory_link(target / "backend" / "late", runtime)
+    copies = []
+    monkeypatch.setattr(
+        deploy_release_snapshot, "_copy_atomic", lambda *args: copies.append(args)
+    )
+
+    with pytest.raises(ValueError, match="linked/reparse"):
+        deploy_release_snapshot.apply_deployment_plan(plan)
+
+    assert copies == []
+    assert previous_main.read_text(encoding="utf-8") == "old main\n"
+    assert protected.read_text(encoding="utf-8") == "preserved\n"
+    assert not (target / create_release_snapshot.BUILD_RECEIPT_NAME).exists()
+
+
+def test_apply_rejects_snapshot_modified_after_planning(tmp_path, monkeypatch):
+    snapshot = _snapshot(tmp_path)
+    target = tmp_path / "target"
+    target.mkdir()
+    plan = deploy_release_snapshot.build_deployment_plan(
+        snapshot=snapshot, target=target
+    )
+    (snapshot / "backend" / "main.py").write_text(
+        "unreviewed change\n", encoding="utf-8"
+    )
+    _refresh_snapshot_digest(snapshot)
+    copies = []
+    monkeypatch.setattr(
+        deploy_release_snapshot, "_copy_atomic", lambda *args: copies.append(args)
+    )
+
+    with pytest.raises(ValueError, match="Snapshot changed"):
+        deploy_release_snapshot.apply_deployment_plan(plan)
+
+    assert copies == []
+    assert list(target.iterdir()) == []
+
+
+def test_bootstrap_discovery_leaves_excluded_runtime_links_alone(tmp_path, monkeypatch):
+    snapshot = _snapshot(tmp_path)
+    target = tmp_path / "target"
+    (target / "backend").mkdir(parents=True)
+    private = tmp_path / "private"
+    private.mkdir()
+    protected = private / "private.txt"
+    protected.write_text("preserved\n", encoding="utf-8")
+    _directory_link(target / "backend" / "logs", private)
+    original_guard = create_release_snapshot.reject_linked_path
+
+    def guard(root, path):
+        assert path != target / "backend" / "logs"
+        return original_guard(root, path)
+
+    monkeypatch.setattr(create_release_snapshot, "reject_linked_path", guard)
+    plan = deploy_release_snapshot.build_deployment_plan(
+        snapshot=snapshot, target=target, bootstrap_prune=True
+    )
+    deploy_release_snapshot.apply_deployment_plan(plan)
+
+    assert protected.read_text(encoding="utf-8") == "preserved\n"
+    assert (target / "backend" / "logs").exists()

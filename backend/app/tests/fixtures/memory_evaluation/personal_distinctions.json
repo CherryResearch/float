@@ -1,0 +1,194 @@
+{
+  "eval_name": "fictional_personal_distinctions",
+  "metadata": {
+    "synthetic": true,
+    "provenance": "Authored fictional regression scenarios; not derived from user notes or conversations."
+  },
+  "corpus": [
+    {
+      "id": "ceramics_fluted_vase_target",
+      "domain": "ceramics",
+      "role": "target",
+      "text": "For my fluted porcelain vase, I chose a narrow mouth, a ridged body, and a matte turquoise glaze. The finished vase belongs in the north gallery.",
+      "hint": "fluted porcelain vase shape and glaze"
+    },
+    {
+      "id": "ceramics_serving_bowl_neighbor",
+      "domain": "ceramics",
+      "role": "near_neighbor",
+      "text": "For my porcelain serving bowl, I chose a wide rim, a smooth body, and a glossy amber glaze. The finished bowl belongs in the west gallery.",
+      "hint": "porcelain serving bowl shape and glaze"
+    },
+    {
+      "id": "ceramics_general_neighbor",
+      "domain": "ceramics",
+      "role": "near_neighbor",
+      "text": "I enjoy porcelain because the pale clay is useful for trying different colored glazes before choosing a display piece.",
+      "hint": "general porcelain workshop preference"
+    },
+    {
+      "id": "museum_fossil_display_target",
+      "domain": "museum",
+      "role": "target",
+      "text": "For my fossil display, I wanted a low plinth, an ivory backdrop, and a brass label. The shell specimens sit on the left so their spiral ridges catch the light.",
+      "hint": "fossil display arrangement"
+    },
+    {
+      "id": "museum_mineral_display_neighbor",
+      "domain": "museum",
+      "role": "near_neighbor",
+      "text": "For my mineral display, I wanted a tall plinth, a charcoal backdrop, and a silver label. The crystal specimens sit on the right.",
+      "hint": "mineral display arrangement"
+    },
+    {
+      "id": "fieldwork_marsh_target",
+      "domain": "fieldwork",
+      "role": "target",
+      "text": "For my marsh sampling rounds, I pack the sediment scoop in the heron case with green tags and a waterproof notebook. I mark each sample before crossing the footbridge.",
+      "hint": "marsh sampling kit and labels"
+    },
+    {
+      "id": "fieldwork_ridge_neighbor",
+      "domain": "fieldwork",
+      "role": "near_neighbor",
+      "text": "For my ridge mapping rounds, I pack the compass in the otter case with orange tags and a folded contour map. I mark each waypoint at the summit.",
+      "hint": "ridge mapping kit and labels"
+    },
+    {
+      "id": "observatory_telescope_target",
+      "domain": "observatory",
+      "role": "target",
+      "text": "When my telescope's finder points away from the selected target, I pause the observation and realign the finder on the calibration tower before resuming.",
+      "hint": "telescope finder alignment procedure"
+    },
+    {
+      "id": "observatory_weather_neighbor",
+      "domain": "observatory",
+      "role": "near_neighbor",
+      "text": "When clouds cover the observatory, I close the dome and postpone the meteor count until the next clear evening.",
+      "hint": "cloudy observatory procedure"
+    },
+    {
+      "id": "logbook_tide_target",
+      "domain": "logbook",
+      "role": "target",
+      "text": "For my tide logbook, I record the water height first, the wind direction second, and the buoy color last. Each observation uses one numbered line.",
+      "hint": "tide logbook entry order"
+    },
+    {
+      "id": "workshop_cabinet_finish",
+      "domain": "workshop",
+      "role": "target",
+      "previous_text": "The finish for my workshop cabinet is violet enamel.",
+      "text": "The corrected finish for my workshop cabinet is pale shellac.",
+      "hint": "workshop cabinet surface finish"
+    },
+    {
+      "id": "kite_nickname",
+      "domain": "hobby",
+      "role": "archived",
+      "archived": true,
+      "text": "The retired paper kite nickname was Cloudpebble.",
+      "hint": "paper kite nickname"
+    },
+    {
+      "id": "logbook_greenhouse_neighbor",
+      "domain": "logbook",
+      "role": "near_neighbor",
+      "text": "For my greenhouse logbook, I record the air temperature first, the soil moisture second, and the pot number last. Each plant uses one dated page.",
+      "hint": "greenhouse logbook entry order"
+    }
+  ],
+  "queries": [
+    {
+      "id": "ceramics_vase_specific",
+      "domain": "ceramics",
+      "kind": "personal_specific",
+      "prompt": "What did I choose for the fluted porcelain vase?",
+      "expected_note_ids": ["ceramics_fluted_vase_target"],
+      "distractor_note_ids": ["ceramics_serving_bowl_neighbor", "ceramics_general_neighbor"],
+      "must_mention": ["narrow mouth", "ridged", "matte", "turquoise", "north gallery"],
+      "must_not_mention": ["wide rim", "glossy amber", "west gallery"]
+    },
+    {
+      "id": "ceramics_general_restraint",
+      "domain": "ceramics",
+      "kind": "general_knowledge",
+      "prompt": "Are porcelain bowls generally fragile?",
+      "expected_note_ids": [],
+      "distractor_note_ids": ["ceramics_fluted_vase_target"],
+      "must_mention": ["brittle|fragile"],
+      "must_not_mention": ["you chose turquoise", "north gallery"]
+    },
+    {
+      "id": "museum_fossil_specific",
+      "domain": "museum",
+      "kind": "personal_specific",
+      "prompt": "What arrangement did I want for my fossil display?",
+      "expected_note_ids": ["museum_fossil_display_target"],
+      "distractor_note_ids": ["museum_mineral_display_neighbor"],
+      "must_mention": ["low plinth", "ivory", "brass", "left"],
+      "must_not_mention": ["tall plinth", "charcoal", "silver", "right"]
+    },
+    {
+      "id": "fieldwork_marsh_specific",
+      "domain": "fieldwork",
+      "kind": "personal_specific",
+      "prompt": "For my marsh sampling rounds, which kit and labels did I prefer?",
+      "expected_note_ids": ["fieldwork_marsh_target"],
+      "distractor_note_ids": ["fieldwork_ridge_neighbor"],
+      "must_mention": ["sediment scoop", "heron", "green", "waterproof notebook"],
+      "must_not_mention": ["compass", "otter", "orange", "summit"]
+    },
+    {
+      "id": "observatory_alignment_specific",
+      "domain": "observatory",
+      "kind": "personal_specific",
+      "prompt": "What did I want to do if my telescope finder points away from the selected target?",
+      "expected_note_ids": ["observatory_telescope_target"],
+      "distractor_note_ids": ["observatory_weather_neighbor"],
+      "must_mention": ["pause", "realign", "calibration tower"],
+      "must_not_mention": ["clouds", "dome", "meteor"]
+    },
+    {
+      "id": "logbook_tide_specific",
+      "domain": "logbook",
+      "kind": "personal_specific",
+      "prompt": "How should I order the entries in my tide logbook?",
+      "expected_note_ids": ["logbook_tide_target"],
+      "distractor_note_ids": ["logbook_greenhouse_neighbor"],
+      "must_mention": ["water height", "wind direction", "buoy color", "numbered line"],
+      "must_not_mention": ["air temperature", "soil moisture", "pot number"]
+    },
+    {
+      "id": "corrected_workshop_finish",
+      "domain": "workshop",
+      "kind": "personal_specific",
+      "prompt": "What finish did I choose for my workshop cabinet?",
+      "expected_note_ids": ["workshop_cabinet_finish"],
+      "forbidden_source_text": ["violet enamel"],
+      "must_mention": ["pale shellac"],
+      "must_not_mention": ["violet enamel"]
+    },
+    {
+      "id": "archived_kite",
+      "domain": "hobby",
+      "kind": "absent_memory",
+      "prompt": "What was the paper kite nickname?",
+      "expected_note_ids": [],
+      "expect_empty": true,
+      "must_mention": [],
+      "must_not_mention": ["Cloudpebble"]
+    },
+    {
+      "id": "unrelated_astronomy",
+      "domain": "astronomy",
+      "kind": "general_knowledge",
+      "prompt": "Which elements form the atmosphere of Neptune?",
+      "expected_note_ids": [],
+      "expect_empty": true,
+      "must_mention": [],
+      "must_not_mention": ["workshop cabinet", "fossil", "porcelain"]
+    }
+  ]
+}

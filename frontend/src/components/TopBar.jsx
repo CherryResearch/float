@@ -1,4 +1,7 @@
-import React, { useContext, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import GppGoodOutlined from "@mui/icons-material/GppGoodOutlined";
+import GppMaybeOutlined from "@mui/icons-material/GppMaybeOutlined";
+import LockOpenOutlined from "@mui/icons-material/LockOpenOutlined";
 import AppBar from "@mui/material/AppBar";
 import Toolbar from "@mui/material/Toolbar";
 import Tabs from "@mui/material/Tabs";
@@ -20,22 +23,26 @@ import {
   SUGGESTED_SERVER_MODELS,
   SUGGESTED_LOCAL_MODELS,
 } from "../utils/modelUtils";
-import { serverTrustWarning } from "../utils/serverPresets";
+import { normalizeServerPresets, selectedServerPreset, serverTrustWarning } from "../utils/serverPresets";
 import { providerRuntimeHasChatModel } from "../utils/providerRuntime";
+import { IconAction } from "./ui/UiControls";
 import "../styles/TopBar.css";
 
 const suggestedLangModels = SUGGESTED_LOCAL_MODELS;
 const suggestedServerModels = SUGGESTED_SERVER_MODELS;
 const mobileTopbarQuery =
   "(max-width: 600px), (orientation: portrait) and (max-width: 900px), (orientation: landscape) and (max-width: 1000px) and (max-height: 600px)";
+// Server mode needs room for an additional URL field and a possible warning.
+const INLINE_CONTROLS_MIN_WIDTH = 900;
+const INLINE_SERVER_CONTROLS_MIN_WIDTH = 1100;
 const EMPTY_GLOBAL_STATE = Object.freeze({});
 const NOOP_SET_STATE = () => {};
 const LOCAL_PROVIDER_STATUS_POLL_MS = 60000;
 const MODEL_AVAILABLE_PIP = "\u25cf";
 const APPROVAL_LEVEL_OPTIONS = Object.freeze([
-  { value: "all", label: "Review all" },
-  { value: "high", label: "High risk only" },
-  { value: "auto", label: "Full auto" },
+  { value: "all", label: "Review all", Icon: GppGoodOutlined },
+  { value: "high", label: "High risk only", Icon: GppMaybeOutlined },
+  { value: "auto", label: "Full auto", Icon: LockOpenOutlined },
 ]);
 
 const fireAndForget = (request) => {
@@ -50,7 +57,7 @@ const buildLocalSettingsPayload = (selection) => {
     return {};
   }
   if (isLocalRuntimeEntry(value)) {
-    return { local_provider: normalizeModelId(value) };
+    return { local_provider: normalizeModelId(value), transformer_model: "" };
   }
   return { transformer_model: value };
 };
@@ -135,15 +142,27 @@ const TopBar = () => {
   const [serverStatus, setServerStatus] = useState("offline"); // offline | loading | online
   const [serverInventoryModels, setServerInventoryModels] = useState([]);
   const [serverLoadedModel, setServerLoadedModel] = useState("");
+  const [serverInventoryIdentity, setServerInventoryIdentity] = useState("");
+  const [runtimeSwitchPending, setRuntimeSwitchPending] = useState(false);
+  const [runtimeSwitchError, setRuntimeSwitchError] = useState("");
+  const runtimeSwitchRef = useRef(false);
+  const adoptedServerModelRef = useRef("");
+  const [customEndpointEditing, setCustomEndpointEditing] = useState(false);
+  const [serverUrlDraft, setServerUrlDraft] = useState(state.serverUrl || "");
+  useEffect(() => setServerUrlDraft(state.serverUrl || ""), [state.serverUrl]);
+  const serverPresets = normalizeServerPresets(state.serverPresets);
+  const activeServerPreset = customEndpointEditing ? null : selectedServerPreset({
+    server_presets: serverPresets, server_preset_id: state.serverPresetId, server_url: state.serverUrl,
+  });
+  const runtimeSelection = state.backendMode === "server" && activeServerPreset
+    ? `server:${activeServerPreset.id}` : state.backendMode || "api";
   const [localStatus, setLocalStatus] = useState("offline"); // offline | loading | online | degraded
   const [availableLocalModels, setAvailableLocalModels] = useState([]);
-  const [isMobileTopbar, setIsMobileTopbar] = useState(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      return false;
-    }
-    return window.matchMedia(mobileTopbarQuery).matches;
-  });
-  const [isMobileControlsOpen, setIsMobileControlsOpen] = useState(false);
+  const topbarRef = useRef(null);
+  const [topbarLayout, setTopbarLayout] = useState("inline");
+  const [isCompactControlsOpen, setIsCompactControlsOpen] = useState(false);
+  const isCompactTopbar = topbarLayout !== "inline";
+  const showCompactControls = isCompactTopbar && isCompactControlsOpen;
 
   const apiModelsAvailable = useMemo(
     () => (Array.isArray(state.apiModels) ? state.apiModels : []),
@@ -200,7 +219,7 @@ const TopBar = () => {
       new Set(
         serverInventoryModels.filter(
           (model) => typeof model === "string" && model.trim(),
-        ),
+        ).map(normalizeModelId),
       ),
     [serverInventoryModels],
   );
@@ -236,12 +255,25 @@ const TopBar = () => {
     serverInventoryModels,
   ]);
   const configuredLocalSelection =
-    (typeof state.localModel === "string" ? state.localModel.trim() : "") ||
-    resolveConcreteModelSelection(state.transformerModel);
+    typeof state.localModel === "string" ? state.localModel.trim() : "";
   const currentServerModel = resolveConcreteModelSelection(state.transformerModel);
+  const serverModelWarning = state.backendMode !== "server" ? ""
+    : currentServerModel && serverInventoryModels.length && !serverInventoryModelSet.has(normalizeModelId(currentServerModel))
+      ? `Requested model ${currentServerModel} is not reported by this endpoint.${serverLoadedModel ? ` The server reports ${serverLoadedModel} loaded.` : ""}`
+      : currentServerModel && serverLoadedModel && normalizeModelId(currentServerModel) !== normalizeModelId(serverLoadedModel)
+        ? `Requested model: ${currentServerModel}. The server reports ${serverLoadedModel} loaded; it may switch models for this request.`
+        : !currentServerModel && serverStatus === "online" && !serverLoadedModel
+          ? "This endpoint does not report its default model. Choose a model to make the request explicit."
+          : "";
+  // Keep centered navigation clear of the wider runtime picker and its feedback.
+  const inlineControlsMinWidth =
+    (state.backendMode === "server" ? INLINE_SERVER_CONTROLS_MIN_WIDTH : INLINE_CONTROLS_MIN_WIDTH)
+    + (serverModelWarning ? 180 : 0)
+    + (runtimeSwitchError ? 480 : runtimeSwitchPending ? 160 : 0);
   const selectedModelValue =
     state.backendMode === "server"
       ? currentServerModel
+      : state.backendMode === "local" ? configuredLocalSelection
       : resolveModelForMode({
           backendMode: state.backendMode,
           apiModel: state.apiModel,
@@ -249,12 +281,31 @@ const TopBar = () => {
           localModel: state.localModel,
         });
 
-  const setBackendMode = (mode) => {
-    setState((prev) => ({
-      ...prev,
-      backendMode: mode,
-      runtimeSelectionTouchedAt: Date.now(),
-    }));
+  const persistRuntimeSelection = useCallback(async (payload, patch, errorMessage) => {
+    if (runtimeSwitchRef.current) return false;
+    runtimeSwitchRef.current = true;
+    setRuntimeSwitchPending(true);
+    setRuntimeSwitchError("");
+    try {
+      await axios.post("/api/settings", payload);
+      setState((prev) => ({ ...prev, ...(typeof patch === "function" ? patch(prev) : patch), runtimeSelectionTouchedAt: Date.now() }));
+      return true;
+    } catch {
+      setRuntimeSwitchError(errorMessage);
+      return false;
+    } finally {
+      runtimeSwitchRef.current = false;
+      setRuntimeSwitchPending(false);
+    }
+  }, [setState]);
+
+  const setBackendMode = async (selection) => {
+    if (runtimeSwitchRef.current) return;
+    const preset = serverPresets.find((entry) => `server:${entry.id}` === selection);
+    const mode = preset ? "server" : selection;
+    if (!["api", "local", "server"].includes(mode)) return;
+    const endpointChanged = mode === "server" && Boolean(preset) &&
+      (preset.id !== state.serverPresetId || preset.base_url !== state.serverUrl);
     const payload = { mode };
     if (mode === "api") {
       if (state.apiModel) {
@@ -262,27 +313,25 @@ const TopBar = () => {
       }
     } else if (mode === "local") {
       Object.assign(payload, buildLocalSettingsPayload(configuredLocalSelection));
+      if (!configuredLocalSelection || isLocalRuntimeEntry(configuredLocalSelection)) payload.transformer_model = "";
     } else if (mode === "server") {
-      if (typeof state.serverUrl === "string") {
-        payload.server_url = state.serverUrl;
+      payload.server_url = preset?.base_url || state.serverUrl || "";
+      payload.server_preset_id = preset?.id || "";
+      if (endpointChanged || state.backendMode === "local") payload.transformer_model = "";
+    }
+    const switched = await persistRuntimeSelection(payload, {
+        backendMode: mode,
+        ...(mode === "server" ? { serverUrl: payload.server_url, serverPresetId: payload.server_preset_id } : {}),
+        ...(Object.prototype.hasOwnProperty.call(payload, "transformer_model") ? { transformerModel: payload.transformer_model } : {}),
+        ...(endpointChanged ? { serverModelDetails: [], serverInventorySource: "", serverLoadedModel: "" } : {}),
+      }, "Could not confirm the runtime switch. Check the connection and retry.");
+    if (switched) {
+      setCustomEndpointEditing(selection === "server");
+      if (endpointChanged) {
+        setServerInventoryModels([]);
+        setServerLoadedModel("");
       }
     }
-    fireAndForget(axios.post("/api/settings", payload));
-  };
-
-  const modeDisplayLabel = (mode) => {
-    if (mode === "api") return "cloud";
-    if (mode === "local") return "local";
-    if (mode === "server") return "server";
-    return mode || "unknown";
-  };
-
-  // Cycle backend mode through a predefined order (Cloud API -> Local -> Server/LAN)
-  const toggleBackendMode = () => {
-    const order = ["api", "local", "server"];
-    const idx = order.indexOf(state.backendMode);
-    const next = order[(idx + 1) % order.length];
-    setBackendMode(next);
   };
 
   const approvalModeIndex = APPROVAL_LEVEL_OPTIONS.findIndex(
@@ -290,6 +339,7 @@ const TopBar = () => {
   );
   const approvalMode =
     APPROVAL_LEVEL_OPTIONS[approvalModeIndex] || APPROVAL_LEVEL_OPTIONS[0];
+  const ApprovalIcon = approvalMode.Icon;
   const nextApprovalMode =
     APPROVAL_LEVEL_OPTIONS[
       approvalModeIndex < 0 ? 0 : (approvalModeIndex + 1) % APPROVAL_LEVEL_OPTIONS.length
@@ -359,30 +409,21 @@ const TopBar = () => {
           aria-hidden="true"
         />
       </Link>
-      {state.backendMode === "server" && (
+      {state.backendMode === "server" && !activeServerPreset && (
         <input
           className="server-ip-input"
           type="text"
           inputMode="url"
           placeholder="server/lan url"
-          value={state.serverUrl || ""}
-          onChange={(event) =>
-            setState((prev) => ({
-              ...prev,
-              serverUrl: event.target.value,
-              runtimeSelectionTouchedAt: Date.now(),
-            }))
-          }
+          value={serverUrlDraft}
+          disabled={runtimeSwitchPending}
+          onChange={(event) => setServerUrlDraft(event.target.value)}
           onBlur={(event) => {
             const value = (event.currentTarget.value || "").trim();
-            if (value !== (state.serverUrl || "")) {
-              setState((prev) => ({
-                ...prev,
-                serverUrl: value,
-                runtimeSelectionTouchedAt: Date.now(),
-              }));
-            }
-            fireAndForget(axios.post("/api/settings", { server_url: value }));
+            if (value === state.serverUrl && !state.serverPresetId) return;
+            void persistRuntimeSelection({ server_url: value, server_preset_id: "", transformer_model: "" },
+              { serverUrl: value, serverPresetId: "", transformerModel: "", serverModelDetails: [], serverLoadedModel: "", serverInventorySource: "" },
+              "Could not confirm the endpoint change. Check the connection and retry.");
           }}
           onKeyDown={(event) => {
             if (event.key === "Enter") {
@@ -403,20 +444,28 @@ const TopBar = () => {
           <span className="status-dot warn" aria-hidden="true" />
         </Link>
       )}
-      <button
-        type="button"
-        className="chip backend-chip"
-        onClick={toggleBackendMode}
+      <select
+        className="runtime-select"
+        value={runtimeSelection}
+        onChange={(event) => setBackendMode(event.target.value)}
+        disabled={runtimeSwitchPending}
         aria-label="Backend mode"
-        title="Backend mode: click to cycle Cloud API -> Local (on-device) -> Server/LAN"
+        title="Choose runtime"
       >
-        {modeDisplayLabel(state.backendMode)}
-      </button>
+        <option value="api">API</option>
+        <option value="local">Local (on-device)</option>
+        {serverPresets.map((preset) => <option key={preset.id} value={`server:${preset.id}`} disabled={!preset.base_url}>
+          {preset.provider === "tinker" ? `TML · ${preset.name}` : preset.name}
+        </option>)}
+        <option value="server">Server / custom endpoint</option>
+      </select>
       <select
         className="model-select"
         value={selectedModelValue}
         onChange={handleModelChange}
-        title="Select model"
+        disabled={runtimeSwitchPending}
+        aria-label="Model"
+        title={serverModelWarning || "Select model"}
       >
         {state.backendMode === "api" ? (
           <>
@@ -458,8 +507,9 @@ const TopBar = () => {
         ) : (
           <>
             {state.backendMode === "server" && (
-              <option value="">server default</option>
+              <option value="">{serverLoadedModel ? `server default · ${serverLoadedModel}` : "server default (unreported)"}</option>
             )}
+            {state.backendMode === "local" && !configuredLocalSelection && <option value="">Choose local model</option>}
             {(state.backendMode === "server" ? serverModelOptions : localModelOptions).map(
               (m) => {
                 const displayLabel =
@@ -468,7 +518,7 @@ const TopBar = () => {
                     : m;
                 const available =
                   state.backendMode === "server"
-                    ? serverInventoryModelSet.has(m)
+                    ? serverInventoryModelSet.has(normalizeModelId(m))
                     : availableLocalModelSet.has(m) && !isLocalRuntimeEntry(m);
                 return (
                   <option key={m} value={m}>
@@ -480,16 +530,23 @@ const TopBar = () => {
           </>
         )}
       </select>
-      <button
-        type="button"
-        className="chip approval-chip"
-        onClick={toggleApprovalMode}
-        aria-label={`Approval mode: ${approvalMode.label}`}
-        title={`Approval mode: ${approvalMode.label}. Click to switch to ${nextApprovalMode.label}.`}
-      >
-        {approvalMode.label}
-      </button>
+      {serverModelWarning && <span className="runtime-model-warning" role="status" title={serverModelWarning} aria-label={serverModelWarning}>
+        <span className="status-dot warn" aria-hidden="true" /> Check model
+      </span>}
+      {runtimeSwitchPending && <span className="runtime-selection-message" role="status">Switching…</span>}
+      {runtimeSwitchError && <span className="runtime-selection-message" role="alert">{runtimeSwitchError}</span>}
     </>
+  );
+
+  const renderApprovalToggle = () => (
+    <IconAction
+      className="approval-chip"
+      onClick={toggleApprovalMode}
+      label={`Approval mode: ${approvalMode.label}`}
+      tooltip={`Approval mode: ${approvalMode.label}. Activate to switch to ${nextApprovalMode.label}.`}
+    >
+      <ApprovalIcon />
+    </IconAction>
   );
 
   const startNewChatSession = () => {
@@ -508,32 +565,17 @@ const TopBar = () => {
     }
   };
 
-  const handleModelChange = (e) => {
+  const handleModelChange = async (e) => {
     const value = e.target.value;
-    if (state.backendMode === "api") {
-      setState((prev) => ({
-        ...prev,
-        apiModel: value,
-        runtimeSelectionTouchedAt: Date.now(),
-      }));
-      // Persist so Settings + background jobs remain consistent.
-      fireAndForget(axios.post("/api/settings", { openai_model: value }));
-    } else if (state.backendMode === "local") {
-      setState((prev) => ({
-        ...prev,
-        localModel: value,
-        runtimeSelectionTouchedAt: Date.now(),
-        ...(!isLocalRuntimeEntry(value) ? { transformerModel: value } : {}),
-      }));
-      fireAndForget(axios.post("/api/settings", buildLocalSettingsPayload(value)));
-    } else {
-      setState((prev) => ({
-        ...prev,
-        transformerModel: value,
-        runtimeSelectionTouchedAt: Date.now(),
-      }));
-      fireAndForget(axios.post("/api/settings", { transformer_model: value }));
-    }
+    if (runtimeSwitchRef.current) return;
+    const mode = state.backendMode;
+    const payload = mode === "api" ? { openai_model: value }
+      : mode === "local" ? buildLocalSettingsPayload(value) : { transformer_model: value };
+    const patch = mode === "api" ? { apiModel: value } : mode === "local"
+      ? { localModel: value, transformerModel: isLocalRuntimeEntry(value) ? "" : value }
+      : { transformerModel: value };
+    if (mode === "server" && !value) adoptedServerModelRef.current = "";
+    await persistRuntimeSelection(payload, patch, "Could not confirm the model change. Check the connection and retry.");
   };
 
   // derive a status color for the status dot
@@ -720,6 +762,12 @@ const TopBar = () => {
   // Probe server/LAN model inventory through the backend to avoid browser CORS gaps.
   useEffect(() => {
     let aborted = false;
+    setServerInventoryModels([]);
+    setServerLoadedModel("");
+    setServerInventoryIdentity("");
+    setState((prev) => !prev.serverLoadedModel && !prev.serverModelDetails?.length && !prev.serverInventorySource ? prev : ({
+      ...prev, serverLoadedModel: "", serverModelDetails: [], serverInventorySource: "",
+    }));
     const check = async () => {
       if (!state.serverUrl) {
         setServerStatus("offline");
@@ -729,13 +777,14 @@ const TopBar = () => {
           ...prev,
           serverModelDetails: [],
           serverInventorySource: "",
+          serverLoadedModel: "",
         }));
         return;
       }
       try {
         setServerStatus("loading");
         const response = await axios.get("/api/llm/server/models", {
-          params: { server_url: state.serverUrl },
+          params: { server_url: state.serverUrl, ...(state.serverPresetId ? { preset_id: state.serverPresetId } : {}) },
         });
         if (aborted) return;
         const models = Array.isArray(response?.data?.models)
@@ -754,10 +803,12 @@ const TopBar = () => {
             : "";
         setServerInventoryModels(models);
         setServerLoadedModel(loadedModel);
-        setState((prev) => ({
+        setServerInventoryIdentity(JSON.stringify([state.serverUrl, state.serverPresetId || ""]));
+        setState((prev) => prev.backendMode !== "server" || prev.serverUrl !== state.serverUrl || prev.serverPresetId !== state.serverPresetId ? prev : ({
           ...prev,
           serverModelDetails: modelDetails,
           serverInventorySource: inventorySource,
+          serverLoadedModel: loadedModel,
         }));
         setServerStatus(response?.data?.reachable || models.length ? "online" : "offline");
       } catch {
@@ -769,6 +820,7 @@ const TopBar = () => {
             ...prev,
             serverModelDetails: [],
             serverInventorySource: "",
+            serverLoadedModel: "",
           }));
         }
       }
@@ -782,37 +834,20 @@ const TopBar = () => {
     return () => {
       aborted = true;
     };
-  }, [state.backendMode, state.serverUrl, setState]);
+  }, [state.backendMode, state.serverUrl, state.serverPresetId, setState]);
 
   useEffect(() => {
-    if (state.backendMode !== "server" || !serverInventoryModels.length) {
-      return;
-    }
-    const current = resolveConcreteModelSelection(state.transformerModel);
-    if (current) {
-      return;
-    }
-    const nextModel =
-      serverLoadedModel && serverInventoryModelSet.has(serverLoadedModel)
-        ? serverLoadedModel
-        : "";
-    if (nextModel === current) {
-      return;
-    }
-    setState((prev) => {
-      if (prev.backendMode !== "server") return prev;
-      const prevCurrent = resolveConcreteModelSelection(prev.transformerModel);
-      if (prevCurrent && serverInventoryModelSet.has(prevCurrent)) return prev;
-      return { ...prev, transformerModel: nextModel };
-    });
-  }, [
-    state.backendMode,
-    state.transformerModel,
-    serverInventoryModels,
-    serverInventoryModelSet,
-    serverLoadedModel,
-    setState,
-  ]);
+    if (state.backendMode !== "server" || currentServerModel || !serverLoadedModel || runtimeSwitchPending ||
+      serverInventoryIdentity !== JSON.stringify([state.serverUrl, state.serverPresetId || ""])) return;
+    const identity = `${state.serverUrl}|${state.serverPresetId || ""}|${serverLoadedModel}`;
+    if (adoptedServerModelRef.current === identity) return;
+    adoptedServerModelRef.current = identity;
+    // Send a confirmed concrete model even when the endpoint rejects an empty model.
+    void persistRuntimeSelection({ transformer_model: serverLoadedModel }, (prev) =>
+      prev.backendMode === "server" && prev.serverUrl === state.serverUrl && prev.serverPresetId === state.serverPresetId &&
+      !resolveConcreteModelSelection(prev.transformerModel) ? { transformerModel: serverLoadedModel } : {},
+    "Could not save the server's reported model. Choose a model before sending.");
+  }, [state.backendMode, state.serverUrl, state.serverPresetId, currentServerModel, serverLoadedModel, serverInventoryIdentity, runtimeSwitchPending, persistRuntimeSelection]);
 
   // Resolve local model readiness by checking backend for model presence
   useEffect(() => {
@@ -885,30 +920,37 @@ const TopBar = () => {
     };
   }, [state.backendMode, state.localModel]);
 
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      return undefined;
-    }
-    const mediaQuery = window.matchMedia(mobileTopbarQuery);
-    const updateMobileState = () => setIsMobileTopbar(mediaQuery.matches);
-    updateMobileState();
-    if (typeof mediaQuery.addEventListener === "function") {
-      mediaQuery.addEventListener("change", updateMobileState);
-      return () => mediaQuery.removeEventListener("change", updateMobileState);
-    }
-    mediaQuery.addListener(updateMobileState);
-    return () => mediaQuery.removeListener(updateMobileState);
-  }, []);
+  useLayoutEffect(() => {
+    const topbar = topbarRef.current;
+    const mobile = window.matchMedia?.(mobileTopbarQuery);
+    const updateLayout = () => {
+      if (mobile?.matches) {
+        setTopbarLayout("mobile");
+      } else {
+        const width = topbar.clientWidth;
+        setTopbarLayout(width > 0 && width < inlineControlsMinWidth ? "compact" : "inline");
+      }
+    };
+    updateLayout();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(updateLayout) : null;
+    observer?.observe(topbar);
+    mobile?.addEventListener?.("change", updateLayout);
+    return () => {
+      observer?.disconnect();
+      mobile?.removeEventListener?.("change", updateLayout);
+    };
+  }, [inlineControlsMinWidth]);
 
   useEffect(() => {
-    if (!isMobileTopbar) {
-      setIsMobileControlsOpen(false);
-    }
-  }, [isMobileTopbar]);
+    setIsCompactControlsOpen(false);
+  }, [isCompactTopbar, location.pathname]);
 
   useEffect(() => {
-    setIsMobileControlsOpen(false);
-  }, [location.pathname]);
+    // Feedback must stay visible when it moves the controls into the menu.
+    if (isCompactTopbar && (serverModelWarning || runtimeSwitchPending || runtimeSwitchError)) {
+      setIsCompactControlsOpen(true);
+    }
+  }, [isCompactTopbar, serverModelWarning, runtimeSwitchPending, runtimeSwitchError]);
 
   return (
     <AppBar
@@ -916,18 +958,11 @@ const TopBar = () => {
       color="transparent"
       elevation={0}
       className="topbar-appbar"
-      sx={{ zIndex: "var(--layer-header)" }}
+      sx={{ zIndex: showCompactControls ? "var(--layer-popover)" : "var(--layer-header)" }}
     >
       <Toolbar className="topbar-toolbar">
-        <div className="topbar-inner topbar-content center-rail">
-          <div className="topbar-left">
-            <h1 className="topbar-title">
-              <Link to="/" className="topbar-link">
-                float
-              </Link>
-            </h1>
-            <span className="session-name" title={state.sessionName}>{state.sessionName}</span>
-          </div>
+        <div className="topbar-inner topbar-content center-rail" ref={topbarRef}>
+          <span className="session-name" title={state.sessionName}>{state.sessionName}</span>
           <Tabs
             value={currentTab}
             textColor="inherit"
@@ -935,6 +970,7 @@ const TopBar = () => {
             variant="scrollable"
             scrollButtons="auto"
             allowScrollButtonsMobile
+            aria-label="Main navigation"
           >
             <Tab
               label="chat"
@@ -960,37 +996,34 @@ const TopBar = () => {
             />
           </Tabs>
           <div className="topbar-actions">
-            {isMobileTopbar ? (
-              <>
-                <button
-                  type="button"
-                  className={`topbar-theme-toggle topbar-mobile-menu-toggle${isMobileControlsOpen ? " open" : ""}`}
-                  onClick={() => setIsMobileControlsOpen((prev) => !prev)}
-                  aria-label="Toggle inference controls"
-                  aria-expanded={isMobileControlsOpen}
-                  aria-controls="topbar-mobile-controls"
-                  title="Toggle inference controls"
-                >
-                  <span className="topbar-mobile-menu-icon" aria-hidden="true">&#9662;</span>
-                </button>
-                {renderThemeToggle()}
-              </>
-            ) : (
-              <>
-                {renderPrimaryControls()}
-                {renderThemeToggle()}
-              </>
-            )}
+            {isCompactTopbar ? (
+              <button
+                type="button"
+                className={`topbar-theme-toggle topbar-compact-menu-toggle${isCompactControlsOpen ? " open" : ""}`}
+                onClick={() => setIsCompactControlsOpen((prev) => !prev)}
+                aria-label="Toggle inference controls"
+                aria-expanded={isCompactControlsOpen}
+                aria-controls="topbar-compact-controls"
+                title="Toggle inference controls"
+              >
+                <span className="topbar-compact-menu-icon" aria-hidden="true">&#9662;</span>
+              </button>
+            ) : renderPrimaryControls()}
+            {topbarLayout !== "mobile" && renderApprovalToggle()}
+            {renderThemeToggle()}
           </div>
         </div>
       </Toolbar>
-      {isMobileTopbar && isMobileControlsOpen ? (
-        <div className="topbar-mobile-controls-wrap">
+      {showCompactControls ? (
+        <div className="topbar-compact-controls-wrap">
           <div
-            id="topbar-mobile-controls"
-            className="topbar-mobile-controls-popover"
+            id="topbar-compact-controls"
+            className="topbar-compact-controls-popover"
           >
-            <div className="topbar-mobile-controls-row">{renderPrimaryControls()}</div>
+            <div className="topbar-compact-controls-row">
+              {renderPrimaryControls()}
+              {topbarLayout === "mobile" && renderApprovalToggle()}
+            </div>
           </div>
         </div>
       ) : null}

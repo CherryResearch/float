@@ -142,7 +142,27 @@ class KnowledgeStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_knowledge_id ON knowledge_chunks(knowledge_id)"
             )
+            # A store may move to a SQLite build without FTS5. In that case
+            # allow ordinary writes and rebuild the index once FTS5 returns.
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'knowledge_passage_add_INSERT'"
+            ).fetchone() and not self._has_fts5(conn):
+                for trigger in (
+                    "add_INSERT",
+                    "add_UPDATE",
+                    "remove_UPDATE",
+                    "remove_DELETE",
+                ):
+                    conn.execute(f"DROP TRIGGER IF EXISTS knowledge_passage_{trigger}")
             conn.commit()
+
+    @staticmethod
+    def _has_fts5(conn: sqlite3.Connection) -> bool:
+        return bool(
+            conn.execute(
+                "SELECT 1 FROM pragma_module_list WHERE name = 'fts5'"
+            ).fetchone()
+        )
 
     def _load_item_row(self, row: sqlite3.Row | None) -> Optional[Dict[str, Any]]:
         if row is None:
@@ -454,6 +474,114 @@ class KnowledgeStore:
             "text": resolved["text"],
             "metadata": resolved["metadata"],
         }
+
+    @staticmethod
+    def _ensure_passage_index(conn: sqlite3.Connection) -> bool:
+        """Install the optional local word index and backfill existing passages once."""
+        if not KnowledgeStore._has_fts5(conn):
+            return False
+        exists = (
+            "SELECT 1 FROM sqlite_master WHERE name = 'knowledge_passage_add_INSERT'"
+        )
+        if conn.execute(exists).fetchone():
+            return True
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute(exists).fetchone():
+            return True
+        conn.execute(
+            """CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_passage_fts USING fts5(
+                text, labels, content='knowledge_passage_content',
+                content_rowid='rowid', tokenize='porter unicode61'
+            )"""
+        )
+        conn.execute(
+            """CREATE VIEW IF NOT EXISTS knowledge_passage_content AS
+               SELECT rowid, text, root_source || ' ' ||
+                   CASE WHEN json_valid(metadata_json) THEN coalesce(
+                       json_extract(metadata_json, '$.title'),
+                       json_extract(metadata_json, '$.filename'), '') ELSE '' END AS labels
+               FROM knowledge_chunks
+               WHERE CASE WHEN json_valid(metadata_json) THEN
+                   coalesce(json_extract(metadata_json, '$.excluded'), 0) = 0 AND
+                   coalesce(json_extract(metadata_json, '$.rag_excluded'), 0) = 0 AND
+                   coalesce(json_extract(metadata_json, '$.recall_indexed'), 1) = 1 AND
+                   coalesce(lower(json_extract(metadata_json, '$.sensitivity')), '') <> 'secret'
+               ELSE 0 END"""
+        )
+        # Read old labels before edits and new labels afterwards. Foreign-key
+        # cascades and older writers updating the same store use these triggers too.
+        for event in ("INSERT", "UPDATE", "DELETE"):
+            if event != "INSERT":
+                conn.execute(
+                    f"""CREATE TRIGGER IF NOT EXISTS knowledge_passage_remove_{event} BEFORE {event}
+                        ON knowledge_chunks BEGIN
+                        INSERT INTO knowledge_passage_fts(knowledge_passage_fts, rowid, text, labels)
+                        SELECT 'delete', rowid, text, labels FROM knowledge_passage_content
+                        WHERE rowid = old.rowid;
+                    END"""
+                )
+            if event != "DELETE":
+                conn.execute(
+                    f"""CREATE TRIGGER IF NOT EXISTS knowledge_passage_add_{event} AFTER {event}
+                        ON knowledge_chunks BEGIN
+                        INSERT INTO knowledge_passage_fts(rowid, text, labels)
+                        SELECT rowid, text, labels FROM knowledge_passage_content
+                        WHERE rowid = new.rowid;
+                    END"""
+                )
+        conn.execute(
+            "INSERT INTO knowledge_passage_fts(knowledge_passage_fts) VALUES ('rebuild')"
+        )
+        return True
+
+    def search_passages(self, query: str, top_k: int) -> List[Dict[str, Any]]:
+        """Find independently citable passages using the local full-text index."""
+        from app.services.recall_ranking import recall_terms, recall_word_score
+
+        terms = recall_terms(query)
+        if not terms or top_k <= 0:
+            return []
+        expression = " OR ".join(f'"{term}"' for term in sorted(terms)[:64])
+        with self._connect() as conn:
+            if not self._ensure_passage_index(conn):
+                # SQLite builds without FTS5 retain the existing canonical search.
+                return self.search(query, top_k)
+            rows = conn.execute(
+                """WITH hits AS MATERIALIZED (
+                       SELECT rowid, rank FROM knowledge_passage_fts
+                       WHERE knowledge_passage_fts MATCH ?
+                   ), ranked AS (
+                       SELECT hits.rowid, hits.rank, row_number() OVER (
+                           PARTITION BY c.knowledge_id ORDER BY hits.rank, c.chunk_index
+                       ) AS passage_number
+                       FROM hits JOIN knowledge_chunks c ON c.rowid = hits.rowid
+                   )
+                   SELECT c.* FROM ranked JOIN knowledge_chunks c ON c.rowid = ranked.rowid
+                   WHERE passage_number = 1
+                   ORDER BY ranked.rank, c.knowledge_id LIMIT ?""",
+                (expression, top_k),
+            ).fetchall()
+        results = []
+        for row in rows:
+            chunk = self._load_chunk_row(row)
+            meta = chunk["metadata"]
+            meta["retrieved_via"] = "lexical"
+            results.append(
+                {
+                    "id": chunk["id"],
+                    "text": chunk["text"],
+                    "metadata": meta,
+                    "score": recall_word_score(
+                        terms,
+                        chunk["text"],
+                        chunk["root_source"],
+                        meta.get("title"),
+                        meta.get("filename"),
+                    ),
+                    "retrieved_via": "lexical",
+                }
+            )
+        return results
 
     def search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
         q = str(query or "").strip()

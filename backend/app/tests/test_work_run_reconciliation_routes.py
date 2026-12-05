@@ -180,13 +180,13 @@ def test_reconcile_route_updates_activity_effect_and_calendar_without_replay(
     ids = _seed_uncertain_effect(calendar_store, store)
     replay_attempts = []
 
-    from app import tasks
+    from workers import scheduled_tool_runner
 
-    def fail_if_replayed(*args, **kwargs):
+    async def fail_if_replayed(*args, **kwargs):
         replay_attempts.append((args, kwargs))
         raise AssertionError("reconciliation must not replay a tool")
 
-    monkeypatch.setattr(tasks, "execute_tool", fail_if_replayed)
+    monkeypatch.setattr(scheduled_tool_runner, "_invoke_tool", fail_if_replayed)
 
     response = client.post(_endpoint(ids), json={"decision": decision})
 

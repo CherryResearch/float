@@ -37,6 +37,7 @@ dist/
 frontend/package-lock.json
 
 # Project data
+*.history.key
 /data/
 /float/data/*
 data/threads/

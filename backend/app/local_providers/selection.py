@@ -5,12 +5,16 @@ from typing import Any, Dict, Optional
 from .manager import LocalProviderManager
 
 
-def normalize_local_provider(value: Any) -> str:
+def normalize_local_provider(value: Any, *, strict: bool = False) -> str:
     raw = str(value or "").strip().lower()
     if raw in {"lm-studio", "lm_studio"}:
         raw = "lmstudio"
-    if raw in {"lmstudio", "ollama", "custom-openai-compatible"}:
+    if LocalProviderManager.is_provider_marker(raw):
         return raw
+    if strict:
+        raise ValueError(
+            "Provider must be 'lmstudio', 'ollama', or 'custom-openai-compatible'."
+        )
     return "lmstudio"
 
 
@@ -40,21 +44,16 @@ def effective_provider_for_runtime(
 ) -> Optional[str]:
     cfg_dict = cfg if isinstance(cfg, dict) else {}
     if explicit_provider:
-        normalized = normalize_local_provider(explicit_provider)
-        if LocalProviderManager.is_provider_marker(normalized):
-            return normalized
+        return normalize_local_provider(explicit_provider, strict=True)
     marker = provider_marker_from_model(requested_model)
     if marker:
         return marker
     if isinstance(requested_model, str) and requested_model.strip():
         return None
-    configured_provider = normalize_local_provider(cfg_dict.get("local_provider"))
-    if LocalProviderManager.is_provider_marker(configured_provider):
-        return configured_provider
-    configured_marker = provider_marker_from_model(cfg_dict.get("transformer_model"))
-    if configured_marker:
-        return configured_marker
-    return None
+    configured_provider = str(cfg_dict.get("local_provider") or "").strip()
+    return normalize_local_provider(
+        configured_provider or cfg_dict.get("transformer_model")
+    )
 
 
 def provider_runtime_response(runtime: Dict[str, Any]) -> Dict[str, Any]:

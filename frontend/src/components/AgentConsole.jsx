@@ -1,7 +1,13 @@
 import React from "react";
 import axios from "axios";
+import PauseRoundedIcon from "@mui/icons-material/PauseRounded";
+import PlayArrowRoundedIcon from "@mui/icons-material/PlayArrowRounded";
+import SecurityOutlinedIcon from "@mui/icons-material/SecurityOutlined";
+import VisibilityOutlinedIcon from "@mui/icons-material/VisibilityOutlined";
 import { useNavigate } from "react-router-dom";
+import { MEMORY_REVIEW_URL } from "../hooks/useMemoryReviewRoute";
 import { GlobalContext } from "../main";
+import { getSidebarWidthBounds } from "../utils/chatWindowSizing";
 import "../styles/Sidebar.css";
 import "../styles/ToolActions.css";
 import "../styles/ToolPayload.css";
@@ -37,12 +43,22 @@ import {
   acquireToolContinuationLock,
   buildToolContinuationLockKey,
   buildToolContinuationSignature,
+  failedToolContinuationAttempt,
   hasMatchingToolContinuationSignature,
+  isFinalToolContinuation,
+  markToolContinuationDeliveryFailed,
   releaseToolContinuationLock,
+  shouldApplyToolContinuationResponse,
+  toolContinuationResponseMetadata,
 } from "../utils/toolContinuations";
+import { postToolContinuation } from "../utils/chatResponseRecovery";
 import { handleUnifiedPress } from "../utils/pointerInteractions";
 import { thinkingPayloadForMode } from "../utils/reasoningEffort";
-import { outputTokenPayload } from "../utils/generationLimits";
+import {
+  formatTokenLimit,
+  outputTokenPayload,
+  resolveRuntimeContextWindow,
+} from "../utils/generationLimits";
 import {
   normalizeToolDisplayMode,
   toolDisplayShowsConsole,
@@ -58,9 +74,6 @@ import {
   mergeContinuationText,
 } from "../utils/continuationText";
 
-const SIDEBAR_MIN_WIDTH = 220;
-const SIDEBAR_MAX_WIDTH = 760;
-const SIDEBAR_VIEWPORT_GUTTER = 96;
 const SIDEBAR_KEYBOARD_STEP = 20;
 const SIDEBAR_KEYBOARD_STEP_FAST = 40;
 const LOCAL_RUNTIME_POLL_MS = 8000;
@@ -107,62 +120,26 @@ const TOKEN_ESTIMATE_KEYS = [
   "status",
   "error",
 ];
-const TOKEN_ESTIMATE_MAX_PART_CHARS = 4000;
-const TOKEN_ESTIMATE_MAX_MESSAGE_CHARS = 16000;
-
-const appendTokenEstimatePart = (parts, value) => {
-  if (value === null || value === undefined) return;
-  if (typeof value === "string") {
-    const text = value.replace(/\s+/g, " ").trim();
-    if (text) parts.push(text.slice(0, TOKEN_ESTIMATE_MAX_PART_CHARS));
-    return;
-  }
-  if (typeof value === "number" || typeof value === "boolean") {
-    parts.push(String(value));
-  }
-};
-
-const collectTokenEstimateText = (value, parts, depth = 0) => {
-  if (value === null || value === undefined || depth > 2) return;
-  if (typeof value !== "object") {
-    appendTokenEstimatePart(parts, value);
-    return;
-  }
+const countEstimateCharacters = (value, depth = 0) => {
+  if (value == null || depth > 2) return 0;
+  if (typeof value === "string") return value.length;
+  if (typeof value === "number" || typeof value === "boolean") return String(value).length;
   if (Array.isArray(value)) {
-    value.slice(0, 12).forEach((entry) =>
-      collectTokenEstimateText(entry, parts, depth + 1),
-    );
-    return;
+    return value.reduce((sum, entry) => sum + countEstimateCharacters(entry, depth + 1), 0);
   }
-  TOKEN_ESTIMATE_KEYS.forEach((key) => {
-    if (Object.prototype.hasOwnProperty.call(value, key)) {
-      collectTokenEstimateText(value[key], parts, depth + 1);
-    }
-  });
-};
-
-const estimateTextTokens = (text) => {
-  const normalized = String(text || "").replace(/\s+/g, " ").trim();
-  if (!normalized) return 0;
-  return Math.max(1, Math.ceil(normalized.length / 4));
+  return TOKEN_ESTIMATE_KEYS.reduce(
+    (sum, key) => sum + countEstimateCharacters(value[key], depth + 1),
+    0,
+  );
 };
 
 const estimateMessageTokens = (message) => {
   if (!message || typeof message !== "object") return 0;
-  const parts = [];
-  appendTokenEstimatePart(parts, message.role);
-  TOKEN_ESTIMATE_KEYS.forEach((key) => {
-    if (Object.prototype.hasOwnProperty.call(message, key)) {
-      collectTokenEstimateText(message[key], parts);
-    }
-  });
-  if (Array.isArray(message.tools)) {
-    message.tools.slice(0, 12).forEach((tool) =>
-      collectTokenEstimateText(tool, parts, 1),
-    );
-  }
-  const text = parts.join("\n").slice(0, TOKEN_ESTIMATE_MAX_MESSAGE_CHARS);
-  return estimateTextTokens(text) + 6;
+  const characters = TOKEN_ESTIMATE_KEYS.reduce(
+    (sum, key) => sum + countEstimateCharacters(message[key]),
+    countEstimateCharacters(message.role) + countEstimateCharacters(message.tools),
+  );
+  return Math.ceil(characters / 4) + 6;
 };
 
 const estimateConversationTokens = (messages) => {
@@ -287,26 +264,28 @@ const statusTone = (status) => {
   const key = (status || "idle").toLowerCase();
   switch (key) {
     case "active":
-      return { label: "active", hue: "var(--color-mint-green)" };
+      return { label: "active", hue: "var(--color-success)" };
     case "running":
-      return { label: "running", hue: "var(--color-mint-green)" };
+      return { label: "running", hue: "var(--color-success)" };
     case "streaming":
-      return { label: "streaming", hue: "var(--color-mint-green)" };
+      return { label: "streaming", hue: "var(--color-success)" };
     case "proposed":
-      return { label: "proposed", hue: "var(--color-lavender)" };
+      return { label: "proposed", hue: "var(--color-primary)" };
+    case "awaiting_review":
+      return { label: "awaiting review", hue: "var(--color-primary)" };
     case "waiting":
     case "pending":
     case "queued":
-      return { label: "pending", hue: "var(--color-lavender)" };
+      return { label: "pending", hue: "var(--color-primary)" };
     case "stop_requested":
-      return { label: "stop requested", hue: "var(--color-warning, #b7791f)" };
+      return { label: "stop requested", hue: "var(--color-warning, var(--color-primary-dark))" };
     case "invoked":
     case "ok":
     case "success":
     case "complete":
       return {
         label: key === "invoked" ? "invoked" : "complete",
-        hue: "var(--color-mint-green)",
+        hue: "var(--color-success)",
       };
     case "scheduled":
       return { label: "scheduled", hue: "var(--color-primary)" };
@@ -685,6 +664,11 @@ const shortOpaqueId = (value, length = 8) => {
 const AGENT_CARD_INTERACTIVE_SELECTOR =
   'button, a, input, select, textarea, label, summary, [role="button"], [data-no-card-toggle="true"]';
 
+function clickedChildControl(event, selector = AGENT_CARD_INTERACTIVE_SELECTOR) {
+  const target = event.target instanceof Element && event.target.closest(selector);
+  return target && target !== event.currentTarget && event.currentTarget.contains(target);
+}
+
 const getRenderableAgentActivity = (agent, { showToolEntries = true } = {}) => {
   const activity = Array.isArray(agent?.events) ? agent.events : [];
   return activity.filter(
@@ -725,13 +709,14 @@ const shouldShowAgentInConsole = (agent, { showToolEntries = true } = {}) => {
 const isBackgroundWorkAgent = (agent) => {
   if (!agent || typeof agent !== "object") return false;
   const id = String(agent.id || agent.agent_id || "").trim().toLowerCase();
-  if (id.startsWith("task:") || id.startsWith("background:") || id.startsWith("reflection:")) {
-    return true;
-  }
   const provenance =
     agent.provenance && typeof agent.provenance === "object" ? agent.provenance : null;
   const kind = String(provenance?.kind || agent.kind || "").trim().toLowerCase();
+  if (id === "system:background-autonomy" || id === "system:celery") return false;
+  if (kind === "fork" || kind === "subchat" || id.startsWith("worker:")) return false;
   return (
+    id.startsWith("task:") || id.startsWith("background:") || id.startsWith("reflection:") ||
+    kind === "memory_consolidation" ||
     kind === "task_chain" ||
     kind === "scheduled_prompt" ||
     kind === "background" ||
@@ -743,6 +728,10 @@ const isActiveRunStatus = (value) =>
   ["active", "running", "streaming", "stop_requested"].includes(
     String(value || "").trim().toLowerCase(),
   );
+
+const awaitsMemoryReview = (agent) =>
+  agent?.provenance?.kind === "memory_consolidation" &&
+  (agent.status === "awaiting_review" || agent.provenance.state === "awaiting_review");
 
 const isReflectionAgent = (agent) => {
   if (!agent || typeof agent !== "object") return false;
@@ -756,7 +745,13 @@ const isReflectionAgent = (agent) => {
 
 const backgroundWorkIdentity = (agent) => {
   if (!isBackgroundWorkAgent(agent)) return "";
+  const domain = isReflectionAgent(agent) ? "reflection" :
+    agent.provenance?.kind === "memory_consolidation" ? "memory" : "task";
   const events = Array.isArray(agent?.events) ? agent.events : [];
+  const eventRuns = new Set(events.map((event) => event?.run_id || event?.metadata?.run_id).filter(Boolean));
+  const run = agent.run_id || agent.metadata?.run_id || agent.provenance?.run_id ||
+    (eventRuns.size === 1 && [...eventRuns][0]);
+  if (run) return `${domain}:run:${run}`;
   const taskIdCandidates = [
     agent?.task_id,
     agent?.metadata?.task_id,
@@ -774,13 +769,12 @@ const backgroundWorkIdentity = (agent) => {
   const taskId = taskIdCandidates
     .map((value) => String(value || "").trim())
     .find(Boolean);
-  if (taskId) return `task:${taskId.toLowerCase()}`;
+  if (taskId) return `${domain}:${taskId}`;
 
   const id = String(agent?.id || agent?.agent_id || agent?.session_id || "")
-    .trim()
-    .toLowerCase();
-  const normalizedId = id.replace(/^(?:task|background|reflection):/, "");
-  return normalizedId ? `task:${normalizedId}` : "";
+    .trim();
+  const normalizedId = id.replace(/^(?:task|background|reflection):/i, "");
+  return normalizedId ? `${domain}:${normalizedId}` : "";
 };
 
 const backgroundAgentTimestamp = (agent) => {
@@ -798,6 +792,9 @@ const backgroundEventIdentity = (entry) =>
     entry?.id,
     entry?.request_id,
     entry?.task_id,
+    entry?.run_id || entry?.metadata?.run_id,
+    entry?.job_id || entry?.metadata?.job_id,
+    entry?.message_id,
     entry?.type,
     entry?.name,
     entry?.status,
@@ -851,6 +848,83 @@ const dedupeBackgroundWorkAgents = (agents) => {
   });
   return output;
 };
+
+const isConsoleFeed = (agent) => String(agent?.id || agent?.agent_id || "") === "orchestrator" &&
+  !["fork", "subchat"].includes(agent?.provenance?.kind);
+
+const workRefs = (record) => ["run_id", "job_id", "task_id"].flatMap((field) => {
+  const value = record?.[field] || record?.metadata?.[field] || record?.provenance?.[field];
+  return value ? [`${field}:${value}`] : [];
+});
+
+function groupConsoleWork(agents) {
+  const records = dedupeBackgroundWorkAgents(agents).filter(isBackgroundWorkAgent);
+  const owners = new Map();
+  for (const record of records) {
+    const refs = new Set([...workRefs(record), ...(record.events || []).flatMap(workRefs)]);
+    const taskKey = String(record.id || "").match(/^(?:task|background|reflection):(.+)$/i)?.[1];
+    if (taskKey) refs.add(`task_id:${taskKey}`);
+    for (const ref of refs) {
+      // Shared task ids cannot identify one of several retained runs.
+      owners.set(ref, owners.has(ref) ? null : record);
+    }
+  }
+  const eventsByOwner = new Map();
+  const updates = new Map();
+  let toolFeed = null;
+  for (const feed of (Array.isArray(agents) ? agents : []).filter(isConsoleFeed)) {
+    const tools = [];
+    const events = getRenderableAgentActivity(feed);
+    for (const entry of events) {
+      const refs = workRefs(entry);
+      const owner = refs.length ? owners.get(refs[0]) : null;
+      if (owner && !(entry.type === "tool" && isReflectionAgent(owner))) {
+        const group = eventsByOwner.get(owner) || [];
+        group.push(entry);
+        eventsByOwner.set(owner, group);
+      } else if (entry.type === "tool") {
+        tools.push(entry);
+      } else {
+        updates.set(backgroundEventIdentity(entry), entry);
+      }
+    }
+    if (!events.length && feed.summary) {
+      const entry = { content: feed.summary, timestamp: feed.updatedAt || feed.updated_at };
+      updates.set(backgroundEventIdentity(entry), entry);
+    }
+    if (tools.length || feed.controls?.available?.length) {
+      toolFeed = { ...feed, label: tools.length ? "Tool activity" : "Work controls", summary: "", events: tools };
+    }
+  }
+  const work = records.map((record) => {
+    const attached = eventsByOwner.get(record);
+    if (!attached) return record;
+    const events = new Map();
+    for (const entry of [...(record.events || []), ...attached]) {
+      events.set(backgroundEventIdentity(entry), entry);
+    }
+    return { ...record, events: [...events.values()].sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0)) };
+  });
+  return {
+    tasks: work.filter((item) => !isReflectionAgent(item)),
+    reflections: work.filter(isReflectionAgent),
+    updates: [...updates.values()].sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0)),
+    toolFeed,
+  };
+}
+
+function renderWorkUpdate(entry) {
+  const description = normalizePreviewText(entry.content || entry.text || entry.message ||
+    entry.description || entry.summary || entry.name || entry.type);
+  const savedKey = entry.type === "thought" && description.startsWith("memory upserted: ")
+    ? description.slice("memory upserted: ".length) : "";
+  return (
+    <li key={backgroundEventIdentity(entry)} data-chain-id={entry.chain_id || entry.message_id || undefined}>
+      <span>{savedKey ? <>Saved memory <strong>{savedKey}</strong></> : description}</span>
+      {entry.timestamp ? <time>{formatTimestamp(entry.timestamp)}</time> : null}
+    </li>
+  );
+}
 
 const GENERIC_REFLECTION_LABELS = new Set([
   "reflection worker",
@@ -977,7 +1051,13 @@ const buildReflectionInspectorRows = (agent, metadata = {}) => {
   return rows;
 };
 
-const THREAD_COLOR_PALETTE = ["#9B8CFF", "#B29ED9", "#6B7AD6", "#86EAA0", "#21B228"];
+const THREAD_COLOR_PALETTE = [
+  "var(--color-primary)",
+  "var(--color-lavender-dark)",
+  "var(--theme-c1-dark)",
+  "var(--theme-c2-light)",
+  "var(--theme-c2-med)",
+];
 
 const getThreadColor = (conversationId) => {
   const normalized = String(conversationId || "").trim();
@@ -1407,6 +1487,7 @@ const resolveEventTimestamp = (value) => {
 
 const AgentConsole = ({
   collapsed = false,
+  receivePrivateAnswer,
   onToggle,
   streamEnabled = true,
   onStreamToggle,
@@ -1421,6 +1502,7 @@ const AgentConsole = ({
   focus = null,
   actions = [],
   syncReviews = { pending: [], recent: [] },
+  onSyncReviewsChanged,
 }) => {
   const navigate = useNavigate();
   const globalContext = React.useContext(GlobalContext);
@@ -1456,7 +1538,7 @@ const AgentConsole = ({
   const [serverRuntimeError, setServerRuntimeError] = React.useState("");
   const [runtimePanelCollapsed, setRuntimePanelCollapsed] = React.useState(true);
   const [runtimePanelHidden, setRuntimePanelHidden] = React.useState(false);
-  const [backgroundPanelCollapsed, setBackgroundPanelCollapsed] = React.useState(true);
+  const [backgroundCollapsePreference, setBackgroundPanelCollapsed] = React.useState(null);
   const [backgroundPanelHidden, setBackgroundPanelHidden] = React.useState(false);
   const [backgroundPromptOpen, setBackgroundPromptOpen] = React.useState(false);
   const [backgroundComposerMode, setBackgroundComposerMode] = React.useState("prompt");
@@ -1470,6 +1552,8 @@ const AgentConsole = ({
   const [reflectionFeedback, setReflectionFeedback] = React.useState("");
   const [reflectionPending, setReflectionPending] = React.useState(false);
   const [providerStatus, setProviderStatus] = React.useState(null);
+  const [providerSnapshotLoading, setProviderSnapshotLoading] = React.useState(false);
+  const [providerSnapshotError, setProviderSnapshotError] = React.useState("");
   const [providerModels, setProviderModels] = React.useState([]);
   const [providerLogs, setProviderLogs] = React.useState([]);
   const [, setProviderLogsCursor] = React.useState(0);
@@ -1536,6 +1620,10 @@ const AgentConsole = ({
   const providerLogsCursorRef = React.useRef(0);
   const providerLogsOpenRef = React.useRef(false);
   const providerActionPendingRef = React.useRef(false);
+  const runtimeRequestRef = React.useRef(0);
+  const serverRuntimeRequestRef = React.useRef(0);
+  const providerSnapshotRequestRef = React.useRef(0);
+  const providerSelectionRef = React.useRef(0);
   const lastVerifyRef = React.useRef({ model: null, at: 0 });
   const syncInboxInteractedRef = React.useRef(false);
   const selectedDirectLocalModel = React.useMemo(
@@ -1570,14 +1658,15 @@ const AgentConsole = ({
       ) || null,
     [agents],
   );
-  const backgroundRunAgents = React.useMemo(
-    () =>
-      (Array.isArray(agents) ? agents : []).filter((agent) => {
-        const id = String(agent?.id || "").trim();
-        return !id.startsWith("system:") && isBackgroundWorkAgent(agent) && !isReflectionAgent(agent);
-      }),
-    [agents],
-  );
+  const work = React.useMemo(() => groupConsoleWork(agents), [agents]);
+  const backgroundRunAgents = work.tasks;
+  const backgroundReflectionAgents = work.reflections;
+  const pendingWorkTools = showToolEntries
+    ? [...backgroundRunAgents, work.toolFeed].filter(Boolean).flatMap((item) => item.events || [])
+        .filter((entry) => entry.type === "tool" && isToolAwaitingReview(entry)).length
+    : 0;
+  const backgroundPanelCollapsed = backgroundCollapsePreference ??
+    !(pendingWorkTools || backgroundRunAgents.some((item) => isActiveRunStatus(item.status) || awaitsMemoryReview(item)));
   const queueJobCount = React.useMemo(() => {
     const resources = backgroundQueueAgent?.resources;
     if (!resources || typeof resources !== "object") return 0;
@@ -1588,7 +1677,7 @@ const AgentConsole = ({
   }, [backgroundQueueAgent]);
   const activeAgentCount = React.useMemo(
     () => {
-      const promptTaskRuns = dedupeBackgroundWorkAgents(backgroundRunAgents).filter(
+      const promptTaskRuns = backgroundRunAgents.filter(
         (agent) => isActiveRunStatus(agent?.status),
       ).length;
       return promptTaskRuns + (isActiveRunStatus(backgroundAutonomyAgent?.status) ? 1 : 0);
@@ -1839,12 +1928,7 @@ const AgentConsole = ({
       setProviderContextDraft(String(runtime.context_length));
     }
   }, []);
-  const backgroundReflectionAgents = React.useMemo(
-    () => dedupeBackgroundWorkAgents(agents).filter(isReflectionAgent),
-    [agents],
-  );
-
-  const renderBackgroundPanel = React.useCallback(() => {
+  const renderBackgroundPanel = (renderTaskCard) => {
     if (backgroundPanelHidden) return null;
     const taskLabel = queueJobCount === 1 ? "1 worker job" : `${queueJobCount} worker jobs`;
     const activeLabel =
@@ -1852,7 +1936,16 @@ const AgentConsole = ({
     const reflectionCount = backgroundReflectionAgents.length;
     const reflectionLabel =
       reflectionCount === 1 ? "1 reflection" : `${reflectionCount} reflections`;
-    const backgroundSubtitle = `${activeLabel}, ${reflectionLabel}, ${taskLabel}`;
+    const needsReview = backgroundRunAgents.filter(awaitsMemoryReview).length;
+    const backgroundSubtitle = [
+      activeAgentCount ? activeLabel : "",
+      needsReview ? `${needsReview} awaiting review` : "",
+      pendingWorkTools ? `${pendingWorkTools} tool approval${pendingWorkTools === 1 ? "" : "s"}` : "",
+      reflectionCount ? reflectionLabel : "",
+      queueJobCount ? taskLabel : "",
+      !activeAgentCount && !needsReview && backgroundRunAgents.length ? `${backgroundRunAgents.length} recorded` : "",
+      work.updates.length ? `${work.updates.length} recent update${work.updates.length === 1 ? "" : "s"}` : "",
+    ].filter(Boolean).join(", ") || "No active work";
     const backgroundDetail = [backgroundAutonomyAgent?.summary, backgroundQueueAgent?.summary]
       .map((value) => (typeof value === "string" ? value.trim() : ""))
       .filter(Boolean)
@@ -1871,7 +1964,7 @@ const AgentConsole = ({
     const backgroundInspector = (
       <StateInspector
         title="Background work"
-        summary="Agent Console owns manual and scheduled background runs. Settings owns the opt-in routine scheduler and its safety budgets."
+        summary="Calendar owns schedules. This console shows jobs and local updates. Settings controls routine reflection."
         rows={[
           { label: "Routine autonomy", value: routineValue },
           {
@@ -1947,7 +2040,7 @@ const AgentConsole = ({
         return (
           <article
             key={reflectionKey || label}
-            className="agent-background-reflection-card"
+            className="agent-background-reflection-card agent-work-row"
             title={label}
           >
             <div className="agent-background-reflection-header">
@@ -2029,19 +2122,29 @@ const AgentConsole = ({
         ariaLabel="background"
         className="agent-background-panel"
         collapsed={backgroundPanelCollapsed}
-        onToggleCollapsed={() => setBackgroundPanelCollapsed((prev) => !prev)}
+        onToggleCollapsed={() => setBackgroundPanelCollapsed(!backgroundPanelCollapsed)}
         onHide={() => setBackgroundPanelHidden(true)}
         status={backgroundInspector}
         expandLabel="Expand background"
         collapseLabel="Collapse background"
         hideLabel="Hide background"
       >
-        <div className="agent-background-composer">
+        <div className="agent-background-composer" data-no-card-toggle="true">
+          {backendReady && backgroundRunAgents.map((agent) => renderTaskCard(agent, true))}
           {reflectionCards.length ? (
             <div className="agent-background-reflection-list" aria-label="background reflections">
               {reflectionCards}
             </div>
           ) : null}
+          {backendReady && work.toolFeed && (showToolEntries || work.toolFeed.controls?.available?.length) ?
+            renderTaskCard(work.toolFeed, true) : null}
+          {work.updates.length > 0 && (
+            <details className="agent-work-updates" data-agent-id="orchestrator"
+              open={!backgroundRunAgents.length && !reflectionCards.length && !work.toolFeed}>
+              <summary>Recent updates ({work.updates.length})</summary>
+              <ol>{work.updates.map(renderWorkUpdate)}</ol>
+            </details>
+          )}
           {backgroundPromptFeedback ? (
             <p className="agent-background-composer-note" role="status">
               {backgroundPromptFeedback}
@@ -2212,69 +2315,24 @@ const AgentConsole = ({
               )}
             </div>
           ) : (
-            <div className="agent-background-compose-buttons">
-              <button
-                type="button"
-                className="agent-background-compose-trigger"
-                onClick={openBackgroundPromptComposer}
-                aria-label="Add background work"
-                title="Add background work"
-              >
-                <span aria-hidden="true" className="agent-background-compose-rule">
-                  --
-                </span>
-                <span aria-hidden="true" className="agent-background-compose-plus">
-                  +
-                </span>
-                <span aria-hidden="true" className="agent-background-compose-rule">
-                  --
-                </span>
-              </button>
-            </div>
+            <button type="button" className="agent-card-control-btn agent-background-add"
+              onClick={openBackgroundPromptComposer}>
+              Add background work
+            </button>
           )}
         </div>
       </ConsoleObjectCard>
     );
-  }, [
-    activeAgentCount,
-    backgroundAutonomyAgent,
-    backgroundComposerMode,
-    backgroundPanelCollapsed,
-    backgroundPanelHidden,
-    backgroundPromptDraft,
-    backgroundPromptFeedback,
-    backgroundPromptOpen,
-    backgroundPromptPending,
-    backgroundQueueAgent,
-    backgroundReflectionAgents,
-    backgroundRunCount,
-    backendReady,
-    hiddenAgents,
-    onOpenConversation,
-    reflectionFeedback,
-    reflectionMemoryKey,
-    reflectionPatience,
-    reflectionPending,
-    reflectionQuestionDraft,
-    reflectionSourceMode,
-    queueJobCount,
-    scheduleBackgroundPrompt,
-    startBackgroundPrompt,
-    submitReflectionTask,
-  ]);
+  };
   const clampSidebarWidth = React.useCallback((value, minWidth, maxWidth) => {
     if (!Number.isFinite(value)) return minWidth;
     return Math.min(maxWidth, Math.max(minWidth, value));
   }, []);
 
-  const getSidebarBounds = React.useCallback(() => {
-    const minWidth = SIDEBAR_MIN_WIDTH;
-    const maxWidth = Math.max(
-      minWidth,
-      Math.min(SIDEBAR_MAX_WIDTH, window.innerWidth - SIDEBAR_VIEWPORT_GUTTER),
-    );
-    return { minWidth, maxWidth };
-  }, []);
+  const getSidebarBounds = React.useCallback(
+    () => getSidebarWidthBounds("right", window.innerWidth),
+    [],
+  );
 
   const applySidebarWidth = React.useCallback(
     (width, { persist = true } = {}) => {
@@ -2527,9 +2585,9 @@ const AgentConsole = ({
   );
   const visibleAgents = React.useMemo(
     () =>
-      dedupeBackgroundWorkAgents(displayAgents).filter(
+      displayAgents.filter(
         (agent) =>
-          !isReflectionAgent(agent) && shouldShowAgentInConsole(agent, { showToolEntries }),
+          !isConsoleFeed(agent) && !isBackgroundWorkAgent(agent) && shouldShowAgentInConsole(agent, { showToolEntries }),
       ),
     [displayAgents, showToolEntries],
   );
@@ -2619,6 +2677,10 @@ const AgentConsole = ({
     () => (Array.isArray(syncReviews?.recent) ? syncReviews.recent : []),
     [syncReviews],
   );
+  const recentSyncReviewIds = React.useMemo(
+    () => syncReviews?.recentIds ?? recentSyncReviews.map((review) => review.id),
+    [recentSyncReviews, syncReviews],
+  );
   const showSyncInbox =
     pendingSyncReviews.length > 0 || recentSyncReviews.length > 0;
   const toolContinueLocksRef = React.useRef(new Set());
@@ -2686,11 +2748,13 @@ const AgentConsole = ({
     },
     [formatBytes],
   );
+  const { tokens: contextLimit, source: contextLimitSource } = resolveRuntimeContextWindow(state, {
+    serverRuntime,
+    providerRuntime: providerStatus || runtimeStatus,
+  });
   const contextBudget = React.useMemo(() => {
     const messages = Array.isArray(state.conversation) ? state.conversation : [];
     const loadedTokens = estimateConversationTokens(messages);
-    const effectiveTokens = loadedTokens;
-    const tokenLimit = parseContextLength(state.maxContextLength);
     const rawTrimMeta =
       state.conversationTrimMeta &&
       typeof state.conversationTrimMeta === "object" &&
@@ -2706,59 +2770,35 @@ const AgentConsole = ({
     const omittedMessages = Math.max(0, totalMessages - loadedMessages);
     const omittedTools = Number(rawTrimMeta?.omitted_tools);
     const compaction = summarizeConversationCompactions(messages);
-    const ratio =
-      tokenLimit && effectiveTokens
-        ? Math.min(1, Math.max(0, effectiveTokens / tokenLimit))
-        : 0;
-    const tone =
-      tokenLimit && ratio >= 0.9
-        ? "error"
-        : tokenLimit && ratio >= 0.75
-          ? "degraded"
-          : tokenLimit
-            ? "connected"
-            : "idle";
+    const ratio = contextLimit ? Math.min(1, loadedTokens / contextLimit) : 0;
+    const tone = !contextLimit ? "idle" : ratio >= 0.9 ? "error" : ratio >= 0.75 ? "degraded" : "connected";
     const totalKnown = !rawTrimMeta || omittedMessages === 0;
     const loadedLabel = formatTokenCount(loadedTokens);
-    const currentLabel = totalKnown ? loadedLabel : `loaded ${loadedLabel}`;
-    const effectiveLabel = tokenLimit
-      ? `${formatTokenCount(effectiveTokens)} / ${formatTokenCount(tokenLimit)}`
-      : formatTokenCount(effectiveTokens);
-    const compactionLabel =
-      compaction.count === 1 ? "1 compaction" : `${compaction.count} compactions`;
-    const metaParts = [
-      `${loadedMessages}/${totalMessages} messages loaded`,
-      compaction.count > 0 ? compactionLabel : "no compactions",
-    ];
+    const capLabel = contextLimit ? formatTokenLimit(contextLimit) : "unknown";
+    const metaParts = [`${loadedMessages}/${totalMessages} messages loaded`];
     if (omittedTools > 0) metaParts.push(`${omittedTools} tools windowed`);
     if (!totalKnown) metaParts.push("full token total is outside the client window");
     return {
-      loadedTokens,
-      effectiveTokens,
-      tokenLimit,
+      tokenLimit: contextLimit,
       ratio,
       tone,
-      totalKnown,
-      loadedMessages,
-      totalMessages,
-      omittedMessages,
-      omittedTools: Number.isFinite(omittedTools) ? omittedTools : 0,
       compaction,
-      currentLabel,
-      effectiveLabel,
-      capLabel: tokenLimit ? formatTokenCount(tokenLimit) : "unset",
       metaLabel: metaParts.join(" | "),
-      pipValue: effectiveLabel,
-      tooltip: `Current loaded estimate: ${loadedLabel}${
-        tokenLimit ? ` / ${formatTokenCount(tokenLimit)} cap` : ""
-      }. ${metaParts.join(". ")}.`,
+      pipValue: `≈${loadedLabel} / ${capLabel}`,
+      tooltip: [
+        `Loaded conversation text is estimated at ${loadedTokens.toLocaleString()} tokens.`,
+        contextLimit
+          ? `${contextLimitSource}: ${contextLimit.toLocaleString()} tokens.`
+          : "The runtime has not reported a context window for this model.",
+        "System instructions, retrieved context, and request formatting can change the actual prompt size.",
+      ].join(" "),
     };
   }, [
     formatTokenCount,
-    parseContextLength,
+    contextLimit,
+    contextLimitSource,
     state.conversation,
     state.conversationTrimMeta,
-    state.maxContextLength,
   ]);
 
   React.useEffect(() => {
@@ -3050,6 +3090,7 @@ const AgentConsole = ({
   }, []);
 
   const fetchRuntimeStatus = React.useCallback(async () => {
+    const requestId = ++runtimeRequestRef.current;
     if (!backendReady || !isLocalMode) {
       setRuntimeStatus(null);
       setRuntimeError("");
@@ -3063,17 +3104,20 @@ const AgentConsole = ({
         params: { quick: true },
         timeout: 2500,
       });
+      if (requestId !== runtimeRequestRef.current) return;
       setRuntimeStatus(res?.data?.runtime || null);
     } catch (err) {
       void err;
+      if (requestId !== runtimeRequestRef.current) return;
       setRuntimeError("Unable to load runtime status.");
     } finally {
-      setRuntimeLoading(false);
+      if (requestId === runtimeRequestRef.current) setRuntimeLoading(false);
     }
   }, [backendReady, isLocalMode]);
 
   const fetchServerRuntimeStatus = React.useCallback(
     async ({ refresh = false } = {}) => {
+      const requestId = ++serverRuntimeRequestRef.current;
       const serverUrl =
         typeof state.serverUrl === "string" ? state.serverUrl.trim() : "";
       if (!backendReady || state.backendMode !== "server" || !serverUrl) {
@@ -3088,43 +3132,54 @@ const AgentConsole = ({
         const res = await axios.get("/api/llm/server/models", {
           params: {
             server_url: serverUrl,
+            ...(state.serverPresetId ? { preset_id: state.serverPresetId } : {}),
             ...(refresh ? { refresh: true } : {}),
           },
         });
+        if (requestId !== serverRuntimeRequestRef.current) return;
         setServerRuntime(res?.data || null);
       } catch (err) {
         void err;
+        if (requestId !== serverRuntimeRequestRef.current) return;
         setServerRuntime({ reachable: false, models: [] });
         setServerRuntimeError("Server/LAN endpoint is not reachable right now.");
       } finally {
-        setServerRuntimeLoading(false);
+        if (requestId === serverRuntimeRequestRef.current) setServerRuntimeLoading(false);
       }
     },
-    [backendReady, state.backendMode, state.serverUrl],
+    [backendReady, state.backendMode, state.serverUrl, state.serverPresetId],
   );
 
   const fetchProviderSnapshot = React.useCallback(async ({ refresh = false } = {}) => {
     if (!backendReady || !selectedLocalProvider) return;
+    const requestId = ++providerSnapshotRequestRef.current;
+    setProviderSnapshotLoading(true);
+    setProviderSnapshotError("");
     try {
       const res = await axios.get("/api/llm/provider/models", {
         params: refresh
           ? { provider: selectedLocalProvider, refresh: true }
           : { provider: selectedLocalProvider },
       });
+      if (requestId !== providerSnapshotRequestRef.current) return;
       applyProviderSnapshot(res?.data || {});
     } catch (err) {
       void err;
-      setProviderStatus((prev) => prev);
-      setProviderModels((prev) => prev);
+      if (requestId !== providerSnapshotRequestRef.current) return;
+      setProviderSnapshotError("Unable to refresh provider status. Try refresh again.");
+    } finally {
+      if (requestId === providerSnapshotRequestRef.current) setProviderSnapshotLoading(false);
     }
   }, [applyProviderSnapshot, backendReady, selectedLocalProvider]);
 
   const fetchProviderRuntimeStatus = React.useCallback(async () => {
     if (!backendReady || !selectedLocalProvider) return;
+    const selection = providerSelectionRef.current;
     try {
       const res = await axios.get("/api/llm/provider/status", {
         params: { provider: selectedLocalProvider, quick: true },
       });
+      if (selection !== providerSelectionRef.current) return;
       setProviderStatus(res?.data?.runtime || null);
     } catch (err) {
       void err;
@@ -3135,6 +3190,7 @@ const AgentConsole = ({
   const fetchProviderLogs = React.useCallback(
     async ({ reset = false } = {}) => {
       if (!backendReady || !selectedLocalProvider) return;
+      const selection = providerSelectionRef.current;
       const cursor = reset ? 0 : providerLogsCursorRef.current;
       try {
         const res = await axios.get("/api/llm/provider/logs", {
@@ -3144,6 +3200,7 @@ const AgentConsole = ({
             limit: 200,
           },
         });
+        if (selection !== providerSelectionRef.current) return;
         const logsPayload = res?.data?.logs || {};
         const entries = Array.isArray(logsPayload.entries) ? logsPayload.entries : [];
         const nextCursor = Number(logsPayload.next_cursor || cursor);
@@ -3156,6 +3213,7 @@ const AgentConsole = ({
         });
       } catch (err) {
         void err;
+        if (selection !== providerSelectionRef.current) return;
         if (reset) {
           providerLogsCursorRef.current = 0;
           setProviderLogs([]);
@@ -3168,22 +3226,31 @@ const AgentConsole = ({
 
   const runProviderAction = React.useCallback(
     async (endpoint, body = {}, actionName = "action") => {
-      if (!backendReady || !selectedLocalProvider) return;
+      if (!backendReady || !selectedLocalProvider || providerActionPendingRef.current) return;
+      const selection = providerSelectionRef.current;
+      providerActionPendingRef.current = true;
       setProviderPendingAction(actionName);
       setProviderActionError("");
       try {
         await axios.post(endpoint, { provider: selectedLocalProvider, ...body });
+        if (selection !== providerSelectionRef.current) return;
         await fetchRuntimeStatus();
+        if (selection !== providerSelectionRef.current) return;
         await fetchProviderSnapshot({ refresh: true });
+        if (selection !== providerSelectionRef.current) return;
         if (providerLogsOpen) {
           await fetchProviderLogs({ reset: true });
         }
       } catch (err) {
+        if (selection !== providerSelectionRef.current) return;
         const detail =
           err?.response?.data?.detail || "Provider action failed. Check runtime logs.";
         setProviderActionError(String(detail));
       } finally {
-        setProviderPendingAction("");
+        if (selection === providerSelectionRef.current) {
+          providerActionPendingRef.current = false;
+          setProviderPendingAction("");
+        }
       }
     },
     [
@@ -3222,23 +3289,31 @@ const AgentConsole = ({
   }, [providerSelectedModel, runProviderAction]);
 
   const handleProviderSetTarget = React.useCallback(async (modelOverride = null) => {
-    if (!backendReady) return;
+    if (!backendReady || providerActionPendingRef.current) return;
     const nextModel = String(modelOverride ?? providerSelectedModel ?? "").trim();
     if (!nextModel) return;
+    const selection = providerSelectionRef.current;
+    providerActionPendingRef.current = true;
     setProviderPendingAction("set-target");
     setProviderActionError("");
     try {
       await axios.post("/api/settings", {
         local_provider_preferred_model: nextModel,
       });
+      if (selection !== providerSelectionRef.current) return;
       await fetchRuntimeStatus();
+      if (selection !== providerSelectionRef.current) return;
       await fetchProviderSnapshot({ refresh: true });
     } catch (err) {
+      if (selection !== providerSelectionRef.current) return;
       const detail =
         err?.response?.data?.detail || "Unable to save the provider target model.";
       setProviderActionError(String(detail));
     } finally {
-      setProviderPendingAction("");
+      if (selection === providerSelectionRef.current) {
+        providerActionPendingRef.current = false;
+        setProviderPendingAction("");
+      }
     }
   }, [
     backendReady,
@@ -3327,8 +3402,9 @@ const AgentConsole = ({
   }, [backendReady, fetchRuntimeStatus]);
 
   const applyContinuation = React.useCallback(
-    (assistantId, continuation, md, ownerSessionId) => {
+    (assistantId, continuation, metadata, ownerSessionId, requestMetadata) => {
       if (!assistantId || !continuation) return;
+      const md = toolContinuationResponseMetadata(metadata || {});
       setState((prev) => {
         if (ownerSessionId && prev.sessionId !== ownerSessionId) return prev;
         const updatedConversation = Array.isArray(prev.conversation)
@@ -3336,6 +3412,7 @@ const AgentConsole = ({
           : [];
         const mIdx = updatedConversation.findIndex((m) => m && m.id === assistantId);
         if (mIdx === -1) return prev;
+        if (!shouldApplyToolContinuationResponse(updatedConversation[mIdx]?.metadata, md, requestMetadata)) return prev;
         if (mIdx !== -1) {
           const existingText = updatedConversation[mIdx]?.text || "";
           const joined = mergeContinuationText(
@@ -3346,6 +3423,7 @@ const AgentConsole = ({
             const nextMetadataBase = {
               ...(updatedConversation[mIdx]?.metadata || {}),
               ...(md || {}),
+              tool_continuation_delivery_failed: false,
               ...(Object.prototype.hasOwnProperty.call(
                 md && typeof md === "object" ? md : {},
                 "tool_response_pending",
@@ -3483,7 +3561,7 @@ const AgentConsole = ({
     if (!target) return;
     focusTokenRef.current = key;
     scrollConsoleTargetIntoView(target, "smooth");
-  }, [normalizedFocus, scrollConsoleTargetIntoView, collapsedAgents, expandedAgents, hiddenAgents, collapsedToolChats]);
+  }, [normalizedFocus, scrollConsoleTargetIntoView, collapsedAgents, expandedAgents, hiddenAgents, collapsedToolChats, backgroundPanelCollapsed, backgroundPanelHidden]);
 
   React.useEffect(() => {
     if (typeof window === "undefined") return undefined;
@@ -3708,6 +3786,20 @@ const AgentConsole = ({
   }, [providerLogsOpen]);
 
   React.useEffect(() => {
+    providerSelectionRef.current += 1;
+    providerActionPendingRef.current = false;
+    setProviderPendingAction("");
+    setProviderActionError("");
+    setProviderStatus(null);
+    setProviderModels([]);
+    setProviderSelectedModel("");
+    providerAutoSelectedModelRef.current = "";
+    setProviderLogs([]);
+    providerLogsCursorRef.current = 0;
+    return () => { providerSelectionRef.current += 1; };
+  }, [backendReady, state.backendMode, selectedLocalProvider]);
+
+  React.useEffect(() => {
     if (!backendReady || collapsed) return;
     let runtimeId = null;
     if (isLocalMode) {
@@ -3728,7 +3820,10 @@ const AgentConsole = ({
     } else {
       setRuntimeStatus(null);
       setRuntimeError("");
+      setRuntimeLoading(false);
       setProviderStatus(null);
+      setProviderSnapshotLoading(false);
+      setProviderSnapshotError("");
       setProviderActionError("");
       setProviderModels([]);
       setProviderLogs([]);
@@ -3738,6 +3833,8 @@ const AgentConsole = ({
     fetchResourceSnapshot();
     const resourceId = setInterval(fetchResourceSnapshot, 12000);
     return () => {
+      runtimeRequestRef.current += 1;
+      providerSnapshotRequestRef.current += 1;
       if (runtimeId) clearInterval(runtimeId);
       clearInterval(resourceId);
     };
@@ -3754,9 +3851,9 @@ const AgentConsole = ({
   ]);
 
   React.useEffect(() => {
+    setServerRuntime(null);
+    setServerRuntimeError("");
     if (!backendReady || collapsed || state.backendMode !== "server") {
-      setServerRuntime(null);
-      setServerRuntimeError("");
       setServerRuntimeLoading(false);
       return undefined;
     }
@@ -3765,7 +3862,10 @@ const AgentConsole = ({
       fetchServerRuntimeStatus,
       SERVER_RUNTIME_POLL_MS,
     );
-    return () => clearInterval(serverRuntimeId);
+    return () => {
+      serverRuntimeRequestRef.current += 1;
+      clearInterval(serverRuntimeId);
+    };
   }, [backendReady, collapsed, fetchServerRuntimeStatus, state.backendMode]);
 
   React.useEffect(() => {
@@ -3933,7 +4033,7 @@ const AgentConsole = ({
     setSyncReviewFeedback("");
     setSyncInboxCollapsed(true);
     setSyncInboxHidden(false);
-    setBackgroundPanelCollapsed(true);
+    setBackgroundPanelCollapsed(null);
     setBackgroundPanelHidden(false);
     setBackgroundPromptOpen(false);
     setBackgroundComposerMode("prompt");
@@ -4002,11 +4102,18 @@ const AgentConsole = ({
   }, [agents]);
   React.useEffect(() => {
     if (!normalizedFocus) return;
-    const matching = displayAgents.filter((agent) =>
+    const matchesAgent = (agent) =>
       (normalizedFocus.agentId && String(agent.id) === normalizedFocus.agentId) ||
-      (agent.events || []).some(matchesFocus),
+      (agent.events || []).some(matchesFocus);
+    const workMatches = [...work.tasks, ...work.reflections, work.toolFeed].filter(
+      (agent) => agent && matchesAgent(agent),
     );
+    const matching = [...displayAgents.filter(matchesAgent), ...workMatches];
     if (!matching.length) return;
+    if (workMatches.length || matching.some(isConsoleFeed)) {
+      setBackgroundPanelHidden(false);
+      setBackgroundPanelCollapsed(false);
+    }
     const agentIds = matching.map((agent) => String(agent.id));
     const chatKeys = matching.map((agent) => resolveAgentToolChatKey(agent, state.sessionId)).filter(Boolean);
     const setFlags = (setter, keys, value) => setter((previous) => {
@@ -4021,7 +4128,7 @@ const AgentConsole = ({
     setFlags(setHiddenAgents, agentIds, false);
     setFlags(setCollapsedToolChats, chatKeys, false);
     if (normalizedFocus.chainId) setFlags(setCollapsedChains, [normalizedFocus.chainId], false);
-  }, [normalizedFocus, matchesFocus, displayAgents, state.sessionId]);
+  }, [normalizedFocus, matchesFocus, displayAgents, work, state.sessionId]);
   React.useEffect(() => {
     if (!activeBrowserSession?.sessionId) return;
     setBrowserNavigateDraft(activeBrowserSession.currentUrl || "");
@@ -4199,6 +4306,24 @@ const AgentConsole = ({
     setSyncInboxCollapsed((prev) => !prev);
   }, []);
 
+  const dismissSyncReviews = React.useCallback(async (reviewIds, key) => {
+    setSyncReviewPendingKey(key);
+    setSyncReviewFeedback("");
+    try {
+      const { data } = await axios.post("/api/sync/reviews/dismiss", { review_ids: reviewIds });
+      onSyncReviewsChanged?.(data.sync_reviews);
+      setSyncReviewFeedback(
+        key === "clear-recent" ? "Cleared recent sync notifications." : "Dismissed sync notification.",
+      );
+      void onRefreshAgents?.();
+    } catch (err) {
+      const detail = err?.response?.data?.detail || err?.message || "Could not dismiss sync notifications.";
+      setSyncReviewFeedback(String(detail));
+    } finally {
+      setSyncReviewPendingKey("");
+    }
+  }, [onRefreshAgents, onSyncReviewsChanged]);
+
   const toggleSyncInboxHidden = React.useCallback(() => {
     syncInboxInteractedRef.current = true;
     setSyncInboxHidden((prev) => !prev);
@@ -4274,14 +4399,26 @@ const AgentConsole = ({
                   {syncReviewPendingKey === rejectKey ? "Rejecting..." : "Reject"}
                 </button>
               </div>
-            ) : null}
+            ) : (
+              <div className="agent-sync-review-actions">
+                <button
+                  type="button"
+                  className="agent-card-control-btn"
+                  disabled={!backendReady || Boolean(syncReviewPendingKey)}
+                  aria-label={`Dismiss sync notification from ${sourceLabel}`}
+                  onClick={() => dismissSyncReviews([reviewId], `dismiss:${reviewId}`)}
+                >
+                  {syncReviewPendingKey === `dismiss:${reviewId}` ? "Dismissing..." : "Dismiss"}
+                </button>
+              </div>
+            )}
           </div>
         </article>
       );
     };
 
     const pendingSyncCount = pendingSyncReviews.length;
-    const recentSyncCount = recentSyncReviews.length;
+    const recentSyncCount = recentSyncReviewIds.length;
     const syncInboxFullSubtitle = [
       pendingSyncCount > 0 ? `${pendingSyncCount} pending` : "no pending approvals",
       recentSyncCount > 0 ? `${recentSyncCount} recent` : "",
@@ -4328,7 +4465,18 @@ const AgentConsole = ({
         ) : null}
         {recentSyncReviews.length > 0 ? (
           <div className="agent-sync-review-history">
-            <div className="agent-sync-history-label">recent decisions</div>
+            <div className="agent-sync-history-header">
+              <span className="agent-sync-history-label">recent decisions</span>
+              <button
+                type="button"
+                className="agent-card-control-btn"
+                disabled={!backendReady || Boolean(syncReviewPendingKey)}
+                title="Clear all recent notifications from the inbox. Decisions stay in Sync history."
+                onClick={() => dismissSyncReviews(recentSyncReviewIds, "clear-recent")}
+              >
+                {syncReviewPendingKey === "clear-recent" ? "Clearing..." : "Clear recent"}
+              </button>
+            </div>
             <div className="agent-sync-review-list">
               {recentSyncReviews.map((review) => renderReviewCard(review, "recent"))}
             </div>
@@ -4340,6 +4488,9 @@ const AgentConsole = ({
     navigate,
     pendingSyncReviews,
     recentSyncReviews,
+    recentSyncReviewIds,
+    dismissSyncReviews,
+    backendReady,
     showSyncInbox,
     submitSyncReviewDecision,
     syncInboxCollapsed,
@@ -4575,6 +4726,10 @@ const AgentConsole = ({
       const force = options.force === true;
       const toolsOverride = Array.isArray(options.tools) ? options.tools.filter(Boolean) : null;
       const messageEntry = conversationById.get(messageId);
+      if (!force && (isFinalToolContinuation(messageEntry?.metadata) || messageEntry?.metadata?.tool_continuation_delivery_failed)) return;
+      const retryAttempt = failedToolContinuationAttempt(messageEntry?.metadata);
+      // Saved reply failures need an explicit retry, never an automatic replay.
+      if (retryAttempt && !force) return;
       const baseTools = Array.isArray(messageEntry?.tools) ? [...messageEntry.tools] : [];
       const messageKey = String(messageId);
       let accumulatedUpdates =
@@ -4629,7 +4784,8 @@ const AgentConsole = ({
           state.customOutputTokens,
         );
         const { mode, model, workflow } = resolveContinueTarget(continueTarget);
-        const res = await axios.post("/api/chat/continue", {
+        const showPrivateAnswer = receivePrivateAnswer?.(sessionId, messageId);
+        const data = await postToolContinuation({
           session_id: sessionId,
           message_id: messageId,
           model,
@@ -4637,11 +4793,15 @@ const AgentConsole = ({
           workflow,
           ...thinkingPayload,
           ...outputTokensPayload,
-          tools: batch,
-        });
+          tools: retryAttempt
+            ? baseTools.map((tool) => ({ id: tool.id || tool.request_id }))
+            : batch,
+          ...(retryAttempt ? { retry_failed_continuation_attempt: retryAttempt } : {}),
+        }, messageEntry?.metadata);
         toolResolutionUpdatesRef.current.delete(messageKey);
-        const continuation = res.data?.message || "";
-        const md = res.data?.metadata || {};
+        showPrivateAnswer?.(data?.private_memory_answer);
+        const continuation = data?.message || "";
+        const md = data?.metadata || {};
         if (continuation) {
           applyContinuation(messageId, continuation, {
             ...md,
@@ -4654,10 +4814,11 @@ const AgentConsole = ({
                   tool_continue_semantic_signature: semanticBatchSignature,
                 }
               : {}),
-          }, sessionId);
+          }, sessionId, messageEntry?.metadata);
         }
       } catch (err) {
         console.error("Auto-continue failed", err);
+        setState((prev) => markToolContinuationDeliveryFailed(prev, sessionId, messageId, messageEntry?.metadata || {}));
       } finally {
         if (continuationLockAcquired) {
           releaseToolContinuationLock(continuationLockKey);
@@ -4668,6 +4829,7 @@ const AgentConsole = ({
     [
       applyContinuation,
       conversationById,
+      receivePrivateAnswer,
       resolveContinueTarget,
       setState,
       state.thinkingMode,
@@ -6017,7 +6179,7 @@ const AgentConsole = ({
     );
   };
 
-  const renderAgentCard = (agent) => {
+  const renderAgentCard = (agent, nested = false) => {
     if (!agent) return null;
     const filteredActivity = getRenderableAgentActivity(agent, { showToolEntries });
     const latestActivity = filteredActivity.reduce((latest, entry) =>
@@ -6035,7 +6197,7 @@ const AgentConsole = ({
           type: "stream",
           status: latestActivity.type === "stream" ? latestActivity.status : "",
         }, latestMessage) : null;
-    const cardStatus = savedLifecycle?.status || agent.status;
+    const cardStatus = awaitsMemoryReview(agent) ? "awaiting_review" : savedLifecycle?.status || agent.status;
     const tone = statusTone(cardStatus);
     const latestThought = [...filteredActivity]
       .reverse()
@@ -6100,7 +6262,7 @@ const AgentConsole = ({
       ((normalizedFocus.agentId && agentKeyString === normalizedFocus.agentId) ||
         filteredActivity.some((entry) => matchesFocus(entry)));
     const activeClass = cardStatus === "active" ? " active" : "";
-    const cardClass = `agent-card${activeClass}${cardHasFocus ? " focused" : ""}${
+    const cardClass = `agent-card${nested ? " agent-work-row" : ""}${activeClass}${cardHasFocus ? " focused" : ""}${
       isCompact ? " compact" : ""
     }`;
     const orderedActivity = toolOnlyAgent
@@ -6148,27 +6310,14 @@ const AgentConsole = ({
         className={cardClass}
         data-agent-id={agentKeyString || undefined}
         onClick={(event) => {
-          const target = event.target;
-          if (
-            typeof Element !== "undefined" &&
-            target instanceof Element &&
-            target.closest(`${AGENT_CARD_INTERACTIVE_SELECTOR}, .agent-activity`)
-          ) {
-            return;
-          }
+          if (clickedChildControl(event, `${AGENT_CARD_INTERACTIVE_SELECTOR}, .agent-activity`)) return;
           toggleCompact();
         }}
         role={isCompact ? "button" : undefined}
         tabIndex={isCompact ? 0 : undefined}
         onKeyDown={(event) => {
           if (!isCompact) return;
-          if (
-            typeof Element !== "undefined" &&
-            event.target instanceof Element &&
-            event.target.closest(AGENT_CARD_INTERACTIVE_SELECTOR)
-          ) {
-            return;
-          }
+          if (clickedChildControl(event)) return;
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
             toggleCompact();
@@ -6210,6 +6359,11 @@ const AgentConsole = ({
               )}
             </div>
             <div className="agent-card-controls">
+              {awaitsMemoryReview(agent) && (
+                <a className="agent-card-control-btn" href={MEMORY_REVIEW_URL}>
+                  Review memories
+                </a>
+              )}
               {availableControls.includes("pause") && (
                 <button
                   type="button"
@@ -6506,17 +6660,7 @@ const AgentConsole = ({
                 ? Boolean(entry.name)
                 : entry.name && entryNameKey !== displayLabelKey;
             const handleActivityClick = (event) => {
-              const target = event.target;
-              const interactiveTarget =
-                typeof Element !== "undefined" && target instanceof Element
-                  ? target.closest(AGENT_CARD_INTERACTIVE_SELECTOR)
-                  : null;
-              if (
-                interactiveTarget &&
-                interactiveTarget !== event.currentTarget
-              ) {
-                return;
-              }
+              if (clickedChildControl(event)) return;
               if (chainIdentifier) {
                 toggleCollapsed();
               }
@@ -6541,16 +6685,7 @@ const AgentConsole = ({
                   role={chainIdentifier ? "button" : undefined}
                   tabIndex={chainIdentifier ? 0 : undefined}
                   onKeyDown={(event) => {
-                    const interactiveTarget =
-                      typeof Element !== "undefined" && event.target instanceof Element
-                        ? event.target.closest(AGENT_CARD_INTERACTIVE_SELECTOR)
-                        : null;
-                    if (
-                      interactiveTarget &&
-                      interactiveTarget !== event.currentTarget
-                    ) {
-                      return;
-                    }
+                    if (clickedChildControl(event)) return;
                     if ((event.key === "Enter" || event.key === " ") && chainIdentifier) {
                       event.preventDefault();
                       toggleCollapsed();
@@ -7195,7 +7330,7 @@ const AgentConsole = ({
       >
         <div className="runtime-meter-row">
           <span className="runtime-meter-label">Context budget</span>
-          <span className="runtime-meter-value">{contextBudget.effectiveLabel}</span>
+          <span className="runtime-meter-value">{contextBudget.pipValue}</span>
         </div>
         {contextBudget.tokenLimit ? (
           <div className="runtime-meter-bar" aria-hidden="true">
@@ -7206,13 +7341,9 @@ const AgentConsole = ({
           </div>
         ) : null}
         <div className="runtime-context-budget-grid">
-          <span>current</span>
-          <strong>{contextBudget.currentLabel}</strong>
-          <span>effective</span>
-          <strong>{formatTokenCount(contextBudget.effectiveTokens)}</strong>
-          <span>cap</span>
-          <strong>{contextBudget.capLabel}</strong>
-          <span>compacted</span>
+          <span>Window source</span>
+          <strong>{contextLimitSource || "Not reported"}</strong>
+          <span>Compactions</span>
           <strong>{contextBudget.compaction.count}</strong>
         </div>
         <div className="runtime-meter-meta">{contextBudget.metaLabel}</div>
@@ -7390,7 +7521,6 @@ const AgentConsole = ({
       const serverMode = String(modeLabel).toLowerCase() === "server";
       const apiModel = state.apiModel || "api model not selected";
       const transformerModel = state.transformerModel || "transformer model not selected";
-      const serverModel = serverRuntime?.loaded_model || state.transformerModel || "server default";
       const serverUrl = state.serverUrl || "server url not set";
       const wsStatus = normalizeStatusValue(state.wsStatus);
       const wsLabel =
@@ -7417,7 +7547,18 @@ const AgentConsole = ({
         },
         runtimeNow,
       );
+      const serverModel = runtimeContract.model || "server default";
       const laneLabel = RUNTIME_LANE_LABELS[runtimeContract.lane];
+      const reportedServerModels = Array.isArray(serverRuntime?.models)
+        ? serverRuntime.models.filter((model) => typeof model === "string")
+        : [];
+      const requestedServerModel = String(state.transformerModel || "").trim();
+      const loadedServerModel = String(serverRuntime?.loaded_model || "").trim();
+      const requestedServerModelMissing = serverMode && requestedServerModel &&
+        (reportedServerModels.length > 0 || loadedServerModel) &&
+        !reportedServerModels.some((model) =>
+          normalizeModelId(model) === normalizeModelId(requestedServerModel)) &&
+        normalizeModelId(loadedServerModel) !== normalizeModelId(requestedServerModel);
 
       return (
         <ConsoleObjectCard
@@ -7443,7 +7584,7 @@ const AgentConsole = ({
                 type="button"
                 className="runtime-action-btn"
                 onClick={() => fetchServerRuntimeStatus({ refresh: true })}
-                disabled={serverRuntimeLoading}
+                disabled={!backendReady || !state.serverUrl || serverRuntimeLoading}
                 aria-label="Refresh Server/LAN runtime status"
                 title="Refresh Server/LAN runtime status"
               >
@@ -7465,9 +7606,30 @@ const AgentConsole = ({
           {renderRuntimeContractPips(runtimeContract, false)}
           {renderContextBudgetBlock()}
           {renderRagOperationBlock()}
+          {serverMode && serverRuntimeError ? (
+            <div className="runtime-panel-warning" role="status">
+              {serverRuntimeError}
+            </div>
+          ) : requestedServerModelMissing ? (
+            <div className="runtime-panel-warning" role="status">
+              Requested model {requestedServerModel} is not reported by this endpoint.
+              {loadedServerModel ? ` Loaded model: ${loadedServerModel}.` : ""}
+              {" "}Choose an available model from the model menu.
+            </div>
+          ) : serverMode && requestedServerModel && loadedServerModel &&
+            normalizeModelId(requestedServerModel) !== normalizeModelId(loadedServerModel) ? (
+            <div className="runtime-panel-note" role="status">
+              Requested model: {requestedServerModel}. Server reports loaded model: {loadedServerModel}.
+            </div>
+          ) : serverMode && serverRuntime?.reachable &&
+            runtimeContract.availability === "degraded" ? (
+            <div className="runtime-panel-note" role="status">
+              Endpoint reachable; no chat model is confirmed. Choose a model or load one in the server app.
+            </div>
+          ) : null}
           <div className="runtime-panel-note runtime-panel-summary" role="status">
             {serverMode
-              ? `Server/LAN is ${runtimeContract.availability}, using ${serverModel} via ${serverUrl}. WebSocket is ${wsLabel}.`
+              ? `Server/LAN is ${runtimeContract.availability} at ${serverUrl}. Selected model: ${requestedServerModel || "server default"}. WebSocket is ${wsLabel}.`
               : `Cloud API is ${runtimeContract.availability}, using ${apiModel} with ${transformerModel}. WebSocket is ${wsLabel}.`}
           </div>
         </ConsoleObjectCard>
@@ -7597,6 +7759,7 @@ const AgentConsole = ({
       );
       const runtimeLastError =
         providerActionError ||
+        providerSnapshotError ||
         (
           externalEndpointMode &&
           /remote load endpoint is unavailable/i.test(providerRuntimeLastError)
@@ -7614,7 +7777,7 @@ const AgentConsole = ({
           providerModels,
           providerModel: effectiveSelectedModel,
           providerPreferredModel: providerSelectedModel,
-          providerLoading: runtimeLoading || providerActionPending,
+          providerLoading: runtimeLoading || providerSnapshotLoading || providerActionPending,
           providerError: runtimeLastError,
         },
         runtimeNow,
@@ -7648,8 +7811,7 @@ const AgentConsole = ({
       const unloadBusy = providerPendingAction === "unload";
       const startBusy = providerPendingAction === "start";
       const stopBusy = providerPendingAction === "stop";
-      const setTargetBusy = providerPendingAction === "set-target";
-      const controlsLocked = loadBusy || unloadBusy || setTargetBusy;
+      const controlsLocked = !backendReady || providerActionPending || providerSnapshotLoading;
       const showProviderInventory =
         providerModelOptions.length > 0 || Boolean(effectiveSelectedModel);
       const providerInventoryCount = providerModelOptions.length;
@@ -7728,11 +7890,11 @@ const AgentConsole = ({
                     fetchProviderLogs({ reset: true });
                   }
                 }}
-                disabled={providerActionPending && providerPendingAction === "refresh"}
+                disabled={!backendReady || providerActionPending || providerSnapshotLoading}
                 aria-label="Refresh provider runtime status"
                 title="Refresh provider runtime status"
               >
-                refresh
+                {providerSnapshotLoading ? "checking..." : "refresh"}
               </button>
               <span
                 className={`runtime-freshness-indicator ${providerFreshnessTone}`}
@@ -7818,7 +7980,7 @@ const AgentConsole = ({
                       type="button"
                       className="runtime-action-btn"
                       onClick={handleProviderStart}
-                      disabled={startBusy}
+                      disabled={controlsLocked}
                       title="Start provider server"
                     >
                       {startBusy ? "starting..." : "start"}
@@ -7827,7 +7989,7 @@ const AgentConsole = ({
                       type="button"
                       className="runtime-action-btn"
                       onClick={handleProviderStop}
-                      disabled={stopBusy}
+                      disabled={controlsLocked}
                       title="Stop provider server"
                     >
                       {stopBusy ? "stopping..." : "stop"}
@@ -7874,7 +8036,7 @@ const AgentConsole = ({
                       type="button"
                       className="runtime-action-btn"
                       onClick={handleProviderLoad}
-                      disabled={loadBusy || !effectiveSelectedModel}
+                      disabled={controlsLocked || !effectiveSelectedModel}
                       title="Load selected provider model"
                     >
                       {loadBusy ? "loading..." : "load"}
@@ -7883,7 +8045,7 @@ const AgentConsole = ({
                       type="button"
                       className="runtime-action-btn"
                       onClick={handleProviderUnload}
-                      disabled={unloadBusy || (!effectiveSelectedModel && !loadedModel)}
+                      disabled={controlsLocked || (!effectiveSelectedModel && !loadedModel)}
                       title="Unload provider model"
                     >
                       {unloadBusy ? "unloading..." : "unload"}
@@ -8074,10 +8236,7 @@ const AgentConsole = ({
       if (match?.resources) return match.resources;
       return null;
     })();
-    const tokenLimit =
-      typeof state.maxContextLength === "number" && state.maxContextLength > 0
-        ? state.maxContextLength
-        : null;
+    const tokenLimit = contextLimit;
     const tokenPrompt =
       agentResource?.last_prompt_tokens ?? agentResource?.prompt_tokens_total ?? null;
     const tokenCompletion =
@@ -8554,58 +8713,66 @@ const AgentConsole = ({
             className={`stream-toggle ${streamEnabled ? "on" : "off"}`}
             onClick={onStreamToggle}
             title={streamEnabled ? "Pause console stream" : "Resume console stream"}
+            aria-label={streamEnabled ? "pause" : "resume"}
             aria-pressed={streamEnabled}
           >
-            {streamEnabled ? "pause" : "resume"}
+            {streamEnabled ? (
+              <PauseRoundedIcon className="console-header-icon" />
+            ) : (
+              <PlayArrowRoundedIcon className="console-header-icon" />
+            )}
+            <span className="console-header-label">{streamEnabled ? "pause" : "resume"}</span>
           </button>
           <h2>agent console</h2>
         </div>
-        <div className="right-header-controls-scroll history-controls-scroll">
-          <div className="history-controls-scroll-content right-header-controls-scroll-content">
-            <div className="console-permission-control">
-              <label htmlFor="console-permission-select">tool approval</label>
-              <select
-                id="console-permission-select"
-                className="console-permission-select"
-                value={state.approvalLevel}
-                onChange={handleApprovalLevelChange}
-                title="Choose when Float asks before running tools"
-                aria-label="Tool approval mode"
-              >
-                <option value="all">Review all</option>
-                <option value="high">High Risk Only</option>
-                <option value="auto">Full Auto</option>
-              </select>
-            </div>
-            {hiddenCount > 0 && (
-              <button
-                type="button"
-                className="console-hidden-btn"
-                onClick={handleShowHidden}
-                title="Show hidden console cards"
-                aria-label="Show hidden console cards"
-              >
-                hidden ({hiddenCount})
-              </button>
-            )}
-            <button
-              className="refresh-btn"
-              disabled={refreshDisabled}
-              onClick={handleRefreshClick}
-              aria-label="Refresh agent console"
-              title="Refresh"
+        <div className="right-header-controls-scroll">
+          <div className="console-permission-control">
+            <label htmlFor="console-permission-select" title="Tool approval">
+              <SecurityOutlinedIcon className="console-header-icon" />
+              <span className="console-header-label">tool approval</span>
+            </label>
+            <select
+              id="console-permission-select"
+              className="console-permission-select"
+              value={state.approvalLevel}
+              onChange={handleApprovalLevelChange}
+              title="Choose when Float asks before running tools"
+              aria-label="Tool approval mode"
             >
-              <svg
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="currentColor"
-                aria-hidden="true"
-              >
-                <path d="M17.65 6.35A7.95 7.95 0 0 0 12 4V1L7 6l5 5V7a5 5 0 1 1-4.9 6.1H5.02A7 7 0 1 0 17.65 6.35z" />
-              </svg>
-            </button>
+              <option value="all">Review all</option>
+              <option value="high">High Risk Only</option>
+              <option value="auto">Full Auto</option>
+            </select>
           </div>
+          {hiddenCount > 0 && (
+            <button
+              type="button"
+              className="console-hidden-btn"
+              onClick={handleShowHidden}
+              title="Show hidden console cards"
+              aria-label="Show hidden console cards"
+            >
+              <VisibilityOutlinedIcon className="console-header-icon" />
+              <span className="console-header-label">hidden </span>({hiddenCount})
+            </button>
+          )}
+          <button
+            className="refresh-btn"
+            disabled={refreshDisabled}
+            onClick={handleRefreshClick}
+            aria-label="Refresh agent console"
+            title="Refresh"
+          >
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              aria-hidden="true"
+            >
+              <path d="M17.65 6.35A7.95 7.95 0 0 0 12 4V1L7 6l5 5V7a5 5 0 1 1-4.9 6.1H5.02A7 7 0 1 0 17.65 6.35z" />
+            </svg>
+          </button>
         </div>
       </div>
       <div className="agent-console-body" ref={scrollBodyRef}>
@@ -8621,7 +8788,7 @@ const AgentConsole = ({
             onHide={() => setActionHistoryHidden(true)}
           />
         ) : null}
-        {renderBackgroundPanel()}
+        {renderBackgroundPanel(renderAgentCard)}
         {isCalendar && renderCalendar()}
         {hasInlineToolActivity && (
           <p className="agent-console-note" role="status">
@@ -8631,9 +8798,7 @@ const AgentConsole = ({
         )}
         {backendReady ? (
           visibleAgentItems.length === 0 ? (
-            <p className="agent-console-empty">
-              {loadingSnapshot ? "Loading agents..." : "No active agents yet."}
-            </p>
+            loadingSnapshot ? <p className="agent-console-empty">Loading agents...</p> : null
           ) : (
             visibleAgentItems.map((item) =>
               item.type === "tool-chat-summary"

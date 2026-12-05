@@ -9,6 +9,8 @@ USER_SETTINGS_PATH = REPO_ROOT / "user_settings.json"
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "history": [],
     "approval_level": "all",
+    "_approval_level_explicit": False,
+    "recall_requires_approval": False,
     "theme": "light",
     "visual_theme": "spring",
     "action_history_retention_days": 7,
@@ -63,6 +65,35 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
 }
 
 
+def recall_global_review_is_explicit(settings) -> bool:
+    """Old files naming Review all predate the explicit-choice marker."""
+    return (
+        settings is not None
+        and str(settings.get("approval_level") or "").strip().lower() == "all"
+        and settings.get("_approval_level_explicit", "approval_level" in settings)
+        is True
+    )
+
+
+def _legacy_recall_approval(data):
+    policies = data.get("tool_policies")
+    if not isinstance(policies, dict):
+        return False
+    for name in ("recall", "search_memory_history"):
+        policy = policies.get(name)
+        if isinstance(policy, dict):
+            value = policy.get("approval") or policy.get("approval_requirement")
+            if str(value or "").strip().lower() in {
+                "high",
+                "manual",
+                "review",
+                "confirm",
+                "strict",
+            }:
+                return True
+    return False
+
+
 def load_settings() -> Dict[str, Any]:
     data: Dict[str, Any] = {}
     if USER_SETTINGS_PATH.exists():
@@ -75,6 +106,10 @@ def load_settings() -> Dict[str, Any]:
             return DEFAULT_SETTINGS.copy()
     merged = DEFAULT_SETTINGS.copy()
     merged.update(data)
+    if "_approval_level_explicit" not in data:
+        merged["_approval_level_explicit"] = "approval_level" in data
+    if "recall_requires_approval" not in data:
+        merged["recall_requires_approval"] = _legacy_recall_approval(data)
     return merged
 
 
@@ -85,6 +120,11 @@ def save_settings(data: Dict[str, Any]) -> None:
     except Exception:
         current = {}
     settings = {**current, **data}
+    if "approval_level" in data and (
+        "_approval_level_explicit" not in data
+        or data["approval_level"] != current.get("approval_level", "all")
+    ):
+        settings["_approval_level_explicit"] = True
     if isinstance(current.get("tool_policies"), dict) and isinstance(
         data.get("tool_policies"), dict
     ):

@@ -202,13 +202,14 @@ class OllamaAdapter(LocalProviderAdapter):
         try:
             process.terminate()
             process.wait(timeout=8)
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired):
             try:
                 process.kill()
-            except Exception:
-                pass
-        finally:
-            self._managed_process = None
+                process.wait(timeout=8)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                if process.poll() is None:
+                    return {"ok": False, "error": str(exc), "pid": process.pid}
+        self._managed_process = None
         return {"ok": True, "pid": process.pid, "managed_process": True}
 
     def load_model(

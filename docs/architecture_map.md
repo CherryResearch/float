@@ -53,7 +53,7 @@ Float keeps these concepts separate:
 - `Local (on-device)` / backend mode `local`: Direct local Transformers checkpoints or managed provider markers.
 - Managed local providers: LM Studio/Ollama-style OpenAI-compatible runtimes managed or probed through `backend/app/local_providers/`.
 - `Server/LAN` / backend mode `server`: An already-running OpenAI-compatible server configured by `server_url`; Float does not manage that process. Built-in and user presets keep endpoint/auth-environment metadata in `server_presets.py`, while the official Tinker SDK supplies account base-model and sampler-checkpoint inventory. Inference still uses the shared OpenAI-compatible chat transport.
-- Live voice: OpenAI Realtime is the current cloud-default through `/api/voice/connect`; LiveKit remains a fallback transport and Pipecat is still an explored pipeline option. Gemma 4 is not a live voice transport in this pass.
+- Chat starts voice sessions through `/api/voice/connect`. [The voice router](../backend/app/routers/voice.py) dispatches to [protocol-specific services](../backend/app/services/live/). OpenAI Realtime is the default. GPT-Live exchanges a browser offer through Float, and LiveKit joins an explicitly configured room. [The Pipecat experiment](../scripts/try_pipecat_local_turn.py) runs a single turn against a local model.
 
 Gemma 4 is lane-scoped:
 

@@ -47,7 +47,6 @@ vi.mock("../AgentConsole", () => ({
   ),
 }));
 vi.mock("../Settings", () => ({ default: () => null }));
-vi.mock("../Visualization", () => ({ default: () => null }));
 vi.mock("../KnowledgeViewer", () => ({ default: () => null }));
 vi.mock("../DevPanel", () => ({ default: () => null }));
 vi.mock("../TopBar", () => ({ default: () => null }));
@@ -94,6 +93,18 @@ describe("App sidebar open buttons", () => {
   afterEach(() => {
     vi.useRealTimers();
     globalThis.WebSocket = OriginalWebSocket;
+  });
+
+  test("redirects a legacy graph bookmark to Knowledge visualizations", { timeout: 20000 }, async () => {
+    window.history.replaceState({}, "", "/visualization");
+    const historyLength = window.history.length;
+    const { default: App } = await import("../App");
+    render(<App />);
+
+    await waitFor(() => {
+      expect(window.location.pathname + window.location.search).toBe("/knowledge?tab=visualizations");
+      expect(window.history.length).toBe(historyLength);
+    });
   });
 
   test("click opens left sidebar in narrow layout", async () => {

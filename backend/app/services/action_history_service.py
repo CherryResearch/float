@@ -32,6 +32,7 @@ from app.utils.graph_store import GraphStore
 from app.utils.knowledge_store import KnowledgeStore
 
 DEFAULT_ACTION_HISTORY_RETENTION_DAYS = 7
+_UNCHECKED = object()
 
 
 def _safe_ts(value: Any) -> float:
@@ -942,7 +943,9 @@ class ActionHistoryService:
             return sync._settings_snapshot()  # type: ignore[attr-defined]
         return None
 
-    def _apply_item_snapshot(self, item: Dict[str, Any], snapshot: Any) -> None:
+    def _apply_item_snapshot(
+        self, item: Dict[str, Any], snapshot: Any, *, expected_memory: Any = _UNCHECKED
+    ) -> None:
         resource_type = str(item.get("resource_type") or "")
         resource_id = str(item.get("resource_id") or "")
         section = str(item.get("section") or "")
@@ -977,18 +980,29 @@ class ActionHistoryService:
             )
             return
         if section == "memories":
-            store = memory_store.load()
+            previous = memory_store.load()
+            if expected_memory is not _UNCHECKED:
+                expected_exists = expected_memory is not None
+                if (resource_id in previous) != expected_exists or (
+                    expected_exists
+                    and previous[resource_id] != expected_memory["payload"]
+                ):
+                    raise memory_store.MemoryWriteConflict(
+                        "The memory changed before undo could be saved."
+                    )
+            store = dict(previous)
             if snapshot is None:
                 store.pop(resource_id, None)
             else:
                 store[resource_id] = copy.deepcopy(snapshot.get("payload"))
-            memory_store.save(store)
+            memory_store.save(store, previous=previous)
             manager = getattr(memory_tools, "_MANAGER", None)
-            if manager is not None:
-                try:
-                    manager.store = copy.deepcopy(store)
-                except Exception:
-                    pass
+            if (
+                manager is not None
+                and getattr(manager, "_store_path", None) == memory_store.resolve_path()
+            ):
+                with manager._persist_lock:
+                    manager._load_persisted_store()
             return
         if section == "knowledge":
             store = KnowledgeStore()
@@ -1223,7 +1237,11 @@ class ActionHistoryService:
                 desired = item.get("before")
                 if self._operation_for(current_before, desired) is None:
                     continue
-                self._apply_item_snapshot(item, desired)
+                if item.get("section") == "memories":
+                    expected = current_before if force else item.get("after")
+                    self._apply_item_snapshot(item, desired, expected_memory=expected)
+                else:
+                    self._apply_item_snapshot(item, desired)
                 current_after = self._current_snapshot_for_item(item)
                 operation = self._operation_for(current_before, current_after)
                 if not operation:

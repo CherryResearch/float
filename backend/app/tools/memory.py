@@ -21,16 +21,33 @@ import json
 import re
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Dict, Optional
 
 from app.services import privacy_filter_service
+from app.services.current_text_recall import (
+    collect_text_candidates,
+    group_source_candidates,
+)
+from app.services.graph_memory_recall import graph_hit_is_current, graph_memory_matches
 from app.services.graph_payload_service import apply_graph_payload
 from app.services.rag_provider import (
     get_clip_rag_service,
     get_rag_service,
     try_ingest_text,
 )
+from app.services.recall_ranking import (
+    memory_key_from_meta,
+    memory_retrieval_value,
+    rank_source_evidence,
+    recall_terms,
+    recall_word_score,
+)
+from app.services.reviewed_recall import reviewed_relationship
+from app.services.temporal_recall import current_source_states
 from app.utils import privacy_policy, verify_signature
+from app.utils.graph_store import memory_source_revision
 from app.utils.workspace_registry import (
     load_workspace_state,
     workspace_item_exclusion_reason,
@@ -39,6 +56,34 @@ from app.utils.workspace_registry import (
 _MANAGER = None
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _DEFAULT = object()
+_SAVED_IMAGE_LOOKUP = re.compile(
+    r"\b(?:find|fetch|show(?: me)?|retrieve|open|recall|display|bring up|pull up|look up|"
+    r"locate|see|do (?:we|you) have|where (?:is|are))\s+"
+    r"(?:(?:me|my|our|a|an|the|any|that|those|saved|stored|uploaded|recent|previous|last)\s+)*"
+    r"(?:photo(?:graph)?|picture|image|screenshot|diagram|logo)s?\b",
+    re.I,
+)
+_MEMORY_OVERVIEW = re.compile(
+    r"(?:what do (?:you|u) (?:remember|recall)(?: about me)?|"
+    r"(?:show|list)(?: me)? (?:my |your )?(?:recent |saved )?memories|"
+    r"(?:my |your )?(?:recent|saved) memories|recent)[?!. ]*",
+    re.I,
+)
+_OWNER_REVIEWED_RECALL = ContextVar("owner_reviewed_recall", default=False)
+
+
+@contextmanager
+def owner_reviewed_recall():
+    """Bind an originating-owner check from the host for one tool invocation."""
+    token = _OWNER_REVIEWED_RECALL.set(True)
+    try:
+        yield
+    finally:
+        _OWNER_REVIEWED_RECALL.reset(token)
+
+
+def owner_reviewed_recall_active() -> bool:
+    return _OWNER_REVIEWED_RECALL.get()
 
 
 def set_manager(manager) -> None:  # set at app startup
@@ -201,7 +246,9 @@ def _vectorize_memory_entry(
     if secret:
         mirror_vector = False
     value_text = (
-        privacy_policy.SECRET_MEMORY_REFERENCE if secret else _value_to_text(value)
+        privacy_policy.SECRET_MEMORY_REFERENCE
+        if secret
+        else _value_to_text(memory_retrieval_value(value))
     )
     if not value_text:
         return None
@@ -314,8 +361,13 @@ def _maybe_queue_reflection_after_save(
         )
         result: Dict[str, Any] = {"status": "queued", "task_id": task.get("id")}
         if run_now:
-            result["run"] = service.run_task(str(task.get("id")), force=True)
-            result["status"] = "ran"
+            run = service.run_task(str(task.get("id")), force=True)
+            result["run"] = run
+            result["status"] = run["status"]
+            if run.get("error"):
+                result["error"] = run["error"]
+            if run.get("reason"):
+                result["reason"] = run["reason"]
         return result
     except Exception as exc:
         return {"status": "error", "reason": str(exc)}
@@ -324,6 +376,7 @@ def _maybe_queue_reflection_after_save(
 def _persist_graph_updates(
     *,
     memory_key: str,
+    saved_memory_revision: str | None,
     graph_nodes: Any = None,
     graph_claims: Any = None,
 ) -> Optional[Dict[str, Any]]:
@@ -337,6 +390,7 @@ def _persist_graph_updates(
         default_source_kind="memory",
         default_source_ref=memory_key,
         memory_key=memory_key,
+        saved_memory_revision=saved_memory_revision,
     )
 
 
@@ -407,7 +461,7 @@ def legacy_memory_save(*, user: str, signature: str, **payload: Any) -> Dict[str
     if source:
         record["source"] = source
 
-    _MANAGER.upsert_item(
+    saved_item = _MANAGER.upsert_item(
         key,
         record,
         None,
@@ -416,7 +470,9 @@ def legacy_memory_save(*, user: str, signature: str, **payload: Any) -> Dict[str
         None,
         effective_sensitivity,
         None,
+        source_value={**record, "text": text},
     )
+    revision = memory_source_revision(saved_item) if graph_claims else None
     privacy_updates = privacy_filter_service.metadata_updates(privacy_decision)
     if privacy_updates:
         try:
@@ -449,6 +505,7 @@ def legacy_memory_save(*, user: str, signature: str, **payload: Any) -> Dict[str
         )
     graph_update = _persist_graph_updates(
         memory_key=key,
+        saved_memory_revision=revision,
         graph_nodes=graph_nodes,
         graph_claims=graph_claims,
     )
@@ -566,7 +623,7 @@ def remember(
         extra_kwargs["review_at"] = review_at
     if decay_at is not _DEFAULT:
         extra_kwargs["decay_at"] = decay_at
-    _MANAGER.upsert_item(
+    saved_item = _MANAGER.upsert_item(
         key,
         stored_value,
         None if importance is _DEFAULT else importance,
@@ -575,7 +632,13 @@ def remember(
         None,
         effective_sensitivity,
         None if hint is _DEFAULT else hint,
+        source_value=value,
         **extra_kwargs,
+    )
+    revision = (
+        memory_source_revision(saved_item)
+        if graph_claims is not _DEFAULT and graph_claims
+        else None
     )
     privacy_updates = privacy_filter_service.metadata_updates(privacy_decision)
     if privacy_updates:
@@ -616,6 +679,7 @@ def remember(
     status_text = f"ok ({privacy_notice})" if privacy_notice else "ok"
     graph_update = _persist_graph_updates(
         memory_key=key,
+        saved_memory_revision=revision,
         graph_nodes=None if graph_nodes is _DEFAULT else graph_nodes,
         graph_claims=None if graph_claims is _DEFAULT else graph_claims,
     )
@@ -654,12 +718,15 @@ def recall(
     *,
     user: str,
     signature: str,
+    query: str | object = _DEFAULT,
+    source_ref: dict | object = _DEFAULT,
     for_external: bool | object = _DEFAULT,
     allow_protected: bool | object = _DEFAULT,
     mode: str | object = _DEFAULT,
     top_k: int | object = _DEFAULT,
     include_images: bool | object = _DEFAULT,
     image_top_k: int | object = _DEFAULT,
+    include_source_ref: bool | object = _DEFAULT,
 ) -> Any:
     """Return a memory value or a hybrid recall search result.
 
@@ -669,6 +736,10 @@ def recall(
     payload: Dict[str, Any] = {}
     if key is not _DEFAULT:
         payload["key"] = key
+    if query is not _DEFAULT:
+        payload["query"] = query
+    if source_ref is not _DEFAULT:
+        payload["source_ref"] = source_ref
     if for_external is not _DEFAULT:
         payload["for_external"] = for_external
     if allow_protected is not _DEFAULT:
@@ -681,7 +752,30 @@ def recall(
         payload["include_images"] = include_images
     if image_top_k is not _DEFAULT:
         payload["image_top_k"] = image_top_k
+    if include_source_ref is not _DEFAULT:
+        payload["include_source_ref"] = include_source_ref
     verify_signature(signature, user, "recall", payload)
+    document_ref = None
+    if source_ref is not _DEFAULT or (
+        isinstance(query, str) and query.startswith(("knowledge_id:", "memory_key:"))
+    ):
+        from app.utils.tool_args import normalize_memory_reference
+
+        normalize_memory_reference("recall", payload)
+        document_ref = payload.get("source_ref")
+        key = payload.get("key", _DEFAULT)
+        mode = payload.get("mode", _DEFAULT)
+        query = payload.get("query", _DEFAULT)
+    if query is not _DEFAULT:
+        from app.services.private_memory_investigation import historical_question
+
+        if not isinstance(query, str) or (key is not _DEFAULT and key != query):
+            raise ValueError("Supply one search question or an exact key.")
+        if historical_question("recall", payload):
+            raise PermissionError(
+                "Memory history requires an approved owner-local chat proposal."
+            )
+        key = query
     if _MANAGER is None:
         raise RuntimeError("memory manager not available")
     for_external_flag = bool(for_external) if for_external is not _DEFAULT else False
@@ -696,7 +790,14 @@ def recall(
     normalized_mode = (
         str(mode or "hybrid").strip().lower() if mode is not _DEFAULT else "hybrid"
     )
-    if normalized_mode not in {"hybrid", "canonical", "vector", "memory", "clip"}:
+    if normalized_mode not in {
+        "hybrid",
+        "canonical",
+        "vector",
+        "memory",
+        "clip",
+        "exact",
+    }:
         normalized_mode = "hybrid"
     try:
         search_limit = int(top_k) if top_k is not _DEFAULT else 5
@@ -704,7 +805,11 @@ def recall(
         search_limit = 5
     search_limit = max(1, min(search_limit, 10))
     include_images_flag = (
-        bool(include_images) if include_images is not _DEFAULT else False
+        bool(include_images)
+        if include_images is not _DEFAULT
+        else normalized_mode == "hybrid"
+        and isinstance(query, str)
+        and bool(_SAVED_IMAGE_LOOKUP.search(query))
     )
     try:
         image_limit = int(image_top_k) if image_top_k is not _DEFAULT else search_limit
@@ -713,7 +818,34 @@ def recall(
     image_limit = max(1, min(image_limit, 10))
     requested_key = "" if key is _DEFAULT else str(key or "")
     candidate_key = requested_key.strip()
+    # Broad questions get citable examples without a second key lookup.
+    overview = (
+        query is not _DEFAULT
+        and normalized_mode == "hybrid"
+        and (not candidate_key or bool(_MEMORY_OVERVIEW.fullmatch(candidate_key)))
+    )
     workspace_recall_profiles = load_workspace_state()[0]
+    unavailable_sources: list[str] = []
+    ungrounded_legacy_keys: set[str] = set()
+    owner_local = (
+        owner_reviewed_recall_active()
+        and policy is not None
+        and policy.external is False
+        and not for_external_flag
+    )
+
+    def _with_supporting_source(result, keys):
+        if unavailable_sources and include_source_ref is True:
+            result.update(
+                lookup_status="partial", unavailable_sources=unavailable_sources
+            )
+        if owner_local:
+            supporting = reviewed_relationship(
+                store_path, keys, workspace_profiles=workspace_recall_profiles
+            )
+            if supporting:
+                result["supporting_source"] = supporting
+        return result
 
     def _memory_recall_candidates(key_name: str, item: Any) -> list[str]:
         payload = item if isinstance(item, dict) else {}
@@ -740,6 +872,12 @@ def recall(
         return normalized
 
     def _item_allowed(item: Any, key_name: str = "") -> bool:
+        if selection.get(key_name) not in {None, "current"}:
+            return False
+        if isinstance(item, dict) and (
+            item.get("archived") or item.get("rag_excluded")
+        ):
+            return False
         if isinstance(item, dict) and (
             workspace_item_exclusion_reason(
                 namespace=item.get("source_sync_namespace"),
@@ -773,7 +911,7 @@ def recall(
         value = item.get("value")
         if item.get("encrypted") and isinstance(hint, str) and hint.strip():
             return hint.strip()
-        return _value_to_text(value)
+        return _value_to_text(memory_retrieval_value(value))
 
     def _item_timestamp(item: Any) -> float:
         if not isinstance(item, dict):
@@ -802,21 +940,74 @@ def recall(
             ratio = max(ratio, 0.88)
         return ratio
 
+    raw_store = getattr(_MANAGER, "store", {}) or {}
+    store_path = getattr(_MANAGER, "_store_path", None)
+    selection = current_source_states(store_path, (candidate_key,))
+    if candidate_key and selection.get(candidate_key) not in {None, "current"}:
+        return {
+            "error": "not_current",
+            "requested_key": requested_key,
+            "source_ref": {"key": candidate_key},
+        }
+    item = None
+    if candidate_key and normalized_mode not in {"vector", "clip"}:
+        item = _MANAGER.get_item(candidate_key)
+    if (
+        item is not None
+        and include_source_ref is True
+        and not _item_allowed(item, candidate_key)
+    ):
+        return {"error": "not_found", "requested_key": requested_key}
+    if normalized_mode == "exact" and document_ref is None:
+        if item is None or not _item_allowed(item, candidate_key):
+            return {"error": "not_found", "requested_key": requested_key}
+        value = item.get("value") if isinstance(item, dict) else item
+        return {
+            "key": candidate_key,
+            "source_ref": {"key": candidate_key},
+            "value": value,
+        }
+    graph_matches = []
+    if (
+        owner_local
+        and normalized_mode == "hybrid"
+        and candidate_key
+        and item is None
+        and not overview
+    ):
+        graph_matches = graph_memory_matches(
+            store_path,
+            candidate_key,
+            workspace_profiles=workspace_recall_profiles,
+            limit=search_limit,
+        )
+    if document_ref is None and (item is None or include_images_flag):
+        store_keys = raw_store.keys() if isinstance(raw_store, dict) else ()
+        selection = current_source_states(store_path, store_keys)
     store_items: list[tuple[str, Any]] = []
-    try:
-        if hasattr(_MANAGER, "iter_items"):
-            store_items = list(_MANAGER.iter_items(include_pruned=False, touch=False))
-        else:
-            raw_store = getattr(_MANAGER, "store", {})
-            if isinstance(raw_store, dict):
-                for key_name, raw_item in raw_store.items():
-                    try:
-                        key_str = str(key_name)
-                    except Exception:
-                        continue
-                    store_items.append((key_str, raw_item))
-    except Exception:
-        store_items = []
+    if document_ref is None and (
+        overview
+        or not candidate_key
+        or (
+            item is None
+            and normalized_mode not in {"vector", "clip"}
+            and not graph_matches
+        )
+    ):
+        # Only fuzzy or recent lookup needs to inspect other eligible values.
+        held = {k for k, state in selection.items() if state != "current"}
+        try:
+            if hasattr(_MANAGER, "iter_items"):
+                options = {"exclude_keys": held} if held else {}
+                store_items = _MANAGER.iter_items(
+                    include_pruned=False, touch=False, **options
+                )
+            elif isinstance(raw_store, dict):
+                store_items = [
+                    (str(k), v) for k, v in raw_store.items() if k not in held
+                ]
+        except Exception:
+            store_items = []
 
     def _collect_recent(limit: int = 5) -> tuple[list[str], list[dict[str, Any]]]:
         ranked: list[tuple[float, float, str, Any]] = []
@@ -826,6 +1017,10 @@ def recall(
                 continue
             multiplier = _lifecycle_multiplier(item)
             if multiplier <= 0:
+                continue
+            if overview and (
+                item.get("encrypted") or item.get("sensitivity") == "secret"
+            ):
                 continue
             ranked.append(
                 (
@@ -840,7 +1035,11 @@ def recall(
         details: list[dict[str, Any]] = []
         for _scored_ts, _ts, key_str, item in ranked[:limit]:
             snippet = _make_snippet(_item_text(item), "", 250)
-            entry: Dict[str, Any] = {"key": key_str, "match": "recent"}
+            entry: Dict[str, Any] = {
+                "key": key_str,
+                "source_ref": {"key": key_str},
+                "match": "recent",
+            }
             if snippet:
                 entry["snippet"] = snippet
             details.append(entry)
@@ -888,6 +1087,7 @@ def recall(
             snippet = _make_snippet(_item_text(item), query, 250)
             entry: Dict[str, Any] = {
                 "key": key_str,
+                "source_ref": {"key": key_str},
                 "match": match_type,
                 "score": round(score, 4),
             }
@@ -896,21 +1096,10 @@ def recall(
             details.append(entry)
         return [entry["key"] for entry in details], details, key_scores
 
-    def _memory_key_from_meta(meta: Dict[str, Any]) -> Optional[str]:
-        if not isinstance(meta, dict):
-            return None
-        memory_key = _normalize_optional_str(meta.get("memory_key"))
-        if memory_key:
-            return memory_key
-        source = _normalize_optional_str(meta.get("source") or meta.get("root_source"))
-        if source and source.startswith("memory:"):
-            return source.split("memory:", 1)[1] or None
-        return None
-
     def _canonical_memory_item(
         meta: Dict[str, Any]
     ) -> tuple[Optional[str], Optional[dict[str, Any]]]:
-        memory_key = _memory_key_from_meta(meta)
+        memory_key = memory_key_from_meta(meta)
         if not memory_key:
             return None, None
         try:
@@ -921,10 +1110,12 @@ def recall(
             return memory_key, None
         return memory_key, item
 
-    def _knowledge_allowed(meta: Dict[str, Any]) -> bool:
+    def _knowledge_allowed(meta: Dict[str, Any], *, text_hit=None) -> bool:
         if not isinstance(meta, dict):
             return True
         if meta.get("rag_excluded") or meta.get("excluded"):
+            return False
+        if selection.get(memory_key_from_meta(meta)) not in {None, "current"}:
             return False
         memory_key, canonical_item = _canonical_memory_item(meta)
         if memory_key:
@@ -974,6 +1165,27 @@ def recall(
                 is not None
             ):
                 return False
+            value = canonical_item.get("value")
+            wording = memory_retrieval_value(value)
+            if text_hit is not None and wording is not value:
+                # An older index may have embedded the entire memory.save request,
+                # including private graph labels that are absent from the note.
+                hint = canonical_item.get("hint")
+                projection = (
+                    f"key: {memory_key}\n"
+                    + (f"hint: {hint}\n" if hint else "")
+                    + wording
+                )
+                indexed = " ".join(str(text_hit.get("text") or "").split())
+                if not indexed or indexed not in " ".join(projection.split()):
+                    grounded = recall_word_score(
+                        recall_terms(candidate_key), wording, memory_key, hint
+                    )
+                    if not grounded:
+                        ungrounded_legacy_keys.add(memory_key)
+                        return False
+                    text_hit["score"] = grounded
+                text_hit["text"] = wording
             return True
         lvl = str(meta.get("sensitivity", "mundane")).lower()
         if lvl == "secret" and for_external_flag:
@@ -1005,6 +1217,42 @@ def recall(
             return False
         return True
 
+    if document_ref is not None:
+        identifier = document_ref["knowledge_id"]
+        try:
+            service = get_rag_service(raise_http=False)
+            store = getattr(service, "canonical_store", None)
+            if store is None:
+                return {
+                    "error": "retrieval_unavailable",
+                    "unavailable_sources": ["canonical"],
+                }
+            document = store.get_item(identifier)
+        except Exception:
+            return {
+                "error": "retrieval_unavailable",
+                "unavailable_sources": ["canonical"],
+            }
+        if document and document.get("knowledge_id") == identifier:
+            meta = document.get("metadata")
+            # The canonical store also holds memory projections. A document ID
+            # must never bypass the live memory record's current/review rules.
+            if (
+                isinstance(meta, dict)
+                and not memory_key_from_meta(meta)
+                and meta.get("kind") != "memory"
+                and meta.get("type") != "memory"
+                and not meta.get("archived")
+                and _knowledge_allowed(meta)
+            ):
+                return {
+                    "source_ref": document_ref,
+                    "kind": meta.get("kind") or "document",
+                    "version": document["version"],
+                    "value": document["text"],
+                }
+        return {"error": "not_found", "source_ref": document_ref}
+
     def _knowledge_score(
         match: Dict[str, Any], meta: Dict[str, Any]
     ) -> Optional[float]:
@@ -1021,42 +1269,58 @@ def recall(
         if normalized_mode in {"memory", "clip"}:
             return []
         service = get_rag_service(raise_http=False)
-        if not service:
-            return []
-        raw_matches: list[dict[str, Any]] = []
-        if normalized_mode in {"hybrid", "canonical"}:
-            try:
-                raw_matches.extend(
-                    service.search_canonical(query, top_k=search_limit) or []
-                )
-            except Exception:
-                pass
-        if normalized_mode in {"hybrid", "vector"}:
-            try:
-                vector_matches = service.query(query, top_k=search_limit) or []
-            except Exception:
-                vector_matches = []
-            for match in vector_matches:
-                if not isinstance(match, dict):
-                    continue
-                cloned = dict(match)
-                meta = cloned.get("metadata")
-                if isinstance(meta, dict):
-                    merged_meta = dict(meta)
-                else:
-                    merged_meta = {}
-                merged_meta.setdefault("retrieved_via", "vector")
-                cloned["metadata"] = merged_meta
-                raw_matches.append(cloned)
-        normalized_matches: list[dict[str, Any]] = []
-        seen: set[str] = set()
+        candidate_limit = (
+            max(10, search_limit * 5) if normalized_mode == "hybrid" else search_limit
+        )
+        raw_matches, failed = collect_text_candidates(
+            service, query, candidate_limit, mode=normalized_mode
+        )
+        unavailable_sources.extend(failed)
+        candidate_keys = {memory_key_from_meta(hit["metadata"]) for hit in raw_matches}
+        candidate_keys.discard(None)
+        states = current_source_states(store_path, candidate_keys)
+        for key_name in candidate_keys:
+            selection.pop(key_name, None)
+        selection.update(states)
+        eligible = []
         for match in raw_matches:
             if not isinstance(match, dict):
                 continue
             meta = match.get("metadata")
             meta = dict(meta) if isinstance(meta, dict) else {}
-            if not _knowledge_allowed(meta):
-                continue
+            hit = {**match, "metadata": meta}
+            if _knowledge_allowed(meta, text_hit=hit):
+                _, current = _canonical_memory_item(meta)
+                if current:
+                    # Rank and quote the current wording, including when an
+                    # older mirror matched a previous version of this memory.
+                    hit["text"] = _item_text(current)
+                    hit["score"] = _knowledge_score(hit, meta)
+                eligible.append(hit)
+        # The index search above can outlive a correction or a review decision.
+        graph_sources = {}
+        if graph_matches:
+            graph_states = current_source_states(
+                store_path, [hit["metadata"]["memory_key"] for hit in graph_matches]
+            )
+            for hit in graph_matches:
+                key_name = hit["metadata"]["memory_key"]
+                if graph_states.get(key_name) not in {None, "current"}:
+                    continue
+                _, current = _canonical_memory_item(hit["metadata"])
+                if graph_hit_is_current(hit, current) and _item_allowed(
+                    current, key_name
+                ):
+                    graph_sources[key_name] = hit
+        normalized_matches: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        candidates = group_source_candidates(
+            query, eligible, list(graph_sources.values())
+        )
+        if normalized_mode == "hybrid":
+            candidates = rank_source_evidence(query, candidates)
+        for match in candidates:
+            meta = match["metadata"]
             match_id = str(match.get("id") or meta.get("knowledge_id") or "")
             dedupe_key = match_id or str(
                 meta.get("source") or meta.get("root_source") or ""
@@ -1065,8 +1329,15 @@ def recall(
                 continue
             if dedupe_key:
                 seen.add(dedupe_key)
-            snippet = _make_snippet(str(match.get("text") or ""), query, 250)
-            adjusted_score = _knowledge_score(match, meta)
+            excerpt = str(match.get("text") or "")
+            resolved_memory_key = memory_key_from_meta(meta)
+            if resolved_memory_key in graph_sources:
+                excerpt = graph_sources[resolved_memory_key]["text"]
+            elif resolved_memory_key:
+                _, current_item = _canonical_memory_item(meta)
+                excerpt = _item_text(current_item) if current_item else ""
+            snippet = _make_snippet(excerpt, query, 250)
+            adjusted_score = match.get("score")
             entry: Dict[str, Any] = {
                 "id": match_id or None,
                 "match": str(
@@ -1075,11 +1346,16 @@ def recall(
                 "kind": meta.get("kind") or meta.get("type"),
                 "source": meta.get("source") or meta.get("root_source"),
                 "score": round(adjusted_score, 4)
-                if adjusted_score is not None
+                if isinstance(adjusted_score, (int, float))
                 else None,
             }
-            if meta.get("memory_key"):
-                entry["key"] = meta.get("memory_key")
+            if meta.get("retrieval_methods"):
+                entry["retrieval_methods"] = meta["retrieval_methods"]
+            if resolved_memory_key:
+                entry["key"] = resolved_memory_key
+                entry["source_ref"] = {"key": resolved_memory_key}
+            elif meta.get("knowledge_id"):
+                entry["source_ref"] = {"knowledge_id": meta["knowledge_id"]}
             if snippet:
                 entry["snippet"] = snippet
             normalized_matches.append(entry)
@@ -1144,11 +1420,13 @@ def recall(
             return [], []
         clip_service = get_clip_rag_service(raise_http=False)
         if not clip_service:
+            unavailable_sources.append("images")
             return [], []
         caption_service = get_rag_service(raise_http=False)
         try:
             raw_matches = clip_service.query(query, top_k=image_limit) or []
         except Exception:
+            unavailable_sources.append("images")
             raw_matches = []
         normalized: list[dict[str, Any]] = []
         attachments: list[dict[str, Any]] = []
@@ -1226,11 +1504,20 @@ def recall(
             if attachment:
                 entry["attachment"] = attachment
                 attachments.append(dict(attachment))
+            if memory_key := memory_key_from_meta(merged_meta):
+                entry.update(key=memory_key, source_ref={"key": memory_key})
             normalized.append(entry)
             if len(normalized) >= image_limit:
                 break
         return normalized, attachments
 
+    if overview:
+        _, recent = _collect_recent(search_limit)
+        return {
+            "query": requested_key,
+            "selection": "recent_memories",
+            "matches": recent,
+        }
     if not candidate_key:
         recent_keys, recent_details = _collect_recent()
         return {
@@ -1242,17 +1529,12 @@ def recall(
             "mode": normalized_mode,
         }
 
-    item = (
-        None
-        if normalized_mode in {"vector", "clip"}
-        else _MANAGER.get_item(candidate_key)
-    )
     resolved_key = candidate_key
     resolved_via: str | None = None
     suggestions: list[str] = []
     suggestions_detail: list[dict[str, Any]] = []
     recent_keys: list[str] = []
-    if not item and normalized_mode not in {"vector", "clip"}:
+    if not item and normalized_mode not in {"vector", "clip"} and not graph_matches:
         suggestions, suggestions_detail, key_scores = _collect_matches(candidate_key)
         recent_keys, recent_details = _collect_recent()
         if not suggestions_detail and recent_details:
@@ -1267,12 +1549,16 @@ def recall(
                 allowed_keys.append(key_str)
         prefix_hits = [k for k in allowed_keys if k.lower().startswith(query)]
         fuzzy_key: str | None = None
-        if len(prefix_hits) == 1:
+        exact_casefold = [k for k in prefix_hits if k.lower() == query]
+        if len(exact_casefold) == 1:
+            fuzzy_key = exact_casefold[0]
+        elif len(prefix_hits) == 1:
             fuzzy_key = prefix_hits[0]
-        elif key_scores:
-            key_scores.sort(key=lambda row: row[1], reverse=True)
-            if key_scores[0][1] >= 0.9:
-                fuzzy_key = key_scores[0][0]
+        elif not prefix_hits and key_scores:
+            top = sorted(key_scores, key=lambda row: row[1], reverse=True)[:2]
+            # A typo between two near-identical source keys needs a selection.
+            if top[0][1] >= 0.9 and (len(top) == 1 or top[0][1] - top[1][1] >= 0.05):
+                fuzzy_key = top[0][0]
 
         if fuzzy_key:
             resolved_key = fuzzy_key
@@ -1282,20 +1568,44 @@ def recall(
     image_search_requested = include_images_flag or normalized_mode == "clip"
     if not item:
         knowledge_matches = _search_knowledge(candidate_key)
+        if ungrounded_legacy_keys:
+            # A stale graph-only hit is not a suggestion for the same query.
+            suggestions = [
+                key for key in suggestions if key not in ungrounded_legacy_keys
+            ]
+            suggestions_detail = [
+                row
+                for row in suggestions_detail
+                if row["key"] not in ungrounded_legacy_keys
+            ]
+            recent_keys = [
+                key for key in recent_keys if key not in ungrounded_legacy_keys
+            ]
         image_matches: list[dict[str, Any]] = []
         image_attachments: list[dict[str, Any]] = []
         if image_search_requested:
             image_matches, image_attachments = _search_image_knowledge(candidate_key)
         if knowledge_matches or image_matches:
+            return _with_supporting_source(
+                {
+                    "query": requested_key,
+                    "mode": normalized_mode,
+                    "matches": knowledge_matches,
+                    "image_matches": image_matches,
+                    "image_attachments": image_attachments,
+                    "suggestions": suggestions,
+                    "suggestions_detail": suggestions_detail,
+                    "recent_keys": recent_keys,
+                },
+                [m["key"] for m in knowledge_matches if m.get("key")],
+            )
+        if unavailable_sources and include_source_ref is True:
             return {
-                "query": requested_key,
+                "error": "retrieval_unavailable",
+                "unavailable_sources": unavailable_sources,
+                "requested_key": requested_key,
                 "mode": normalized_mode,
-                "matches": knowledge_matches,
-                "image_matches": image_matches,
-                "image_attachments": image_attachments,
-                "suggestions": suggestions,
                 "suggestions_detail": suggestions_detail,
-                "recent_keys": recent_keys,
             }
         if suggestions or suggestions_detail or recent_keys:
             return {
@@ -1306,8 +1616,20 @@ def recall(
                 "recent_keys": recent_keys,
                 "mode": normalized_mode,
             }
+        if include_source_ref is True:
+            return {
+                "error": "not_found",
+                "requested_key": requested_key,
+                "mode": normalized_mode,
+            }
         return None
     if not isinstance(item, dict):
+        if include_source_ref is True:
+            return {
+                "key": resolved_key,
+                "value": item,
+                "source_ref": {"key": resolved_key},
+            }
         return item
     lvl = str(item.get("sensitivity", "mundane")).lower()
     if for_external_flag:
@@ -1316,6 +1638,8 @@ def recall(
         if lvl == "protected" and not allow_protected_flag:
             return None
     value = item.get("value")
+    if resolved_via:
+        value = memory_retrieval_value(value)
     image_matches: list[dict[str, Any]] = []
     image_attachments: list[dict[str, Any]] = []
     if image_search_requested:
@@ -1323,6 +1647,8 @@ def recall(
     if include_images_flag:
         response: Dict[str, Any] = {
             "value": value,
+            "key": resolved_key,
+            "source_ref": {"key": resolved_key},
             "mode": normalized_mode,
             "image_matches": image_matches,
             "image_attachments": image_attachments,
@@ -1331,15 +1657,29 @@ def recall(
             response["match"] = resolved_via
             response["requested_key"] = requested_key
             response["resolved_key"] = resolved_key
-        return response
+        return _with_supporting_source(response, [resolved_key])
     if resolved_via:
-        return {
-            "match": resolved_via,
-            "requested_key": requested_key,
-            "resolved_key": resolved_key,
-            "value": value,
-            "mode": normalized_mode,
-        }
+        return _with_supporting_source(
+            {
+                "match": resolved_via,
+                "requested_key": requested_key,
+                "resolved_key": resolved_key,
+                "key": resolved_key,
+                "source_ref": {"key": resolved_key},
+                "value": value,
+                "mode": normalized_mode,
+            },
+            [resolved_key],
+        )
+    if include_source_ref is True:
+        return _with_supporting_source(
+            {
+                "key": resolved_key,
+                "value": value,
+                "source_ref": {"key": resolved_key},
+            },
+            [resolved_key],
+        )
     return value
 
 

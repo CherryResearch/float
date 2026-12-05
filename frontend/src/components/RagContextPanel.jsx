@@ -29,7 +29,12 @@ export const normalizeRagMatches = (rawMatches) => {
           ? entry.id.trim()
           : typeof meta.id === "string" && meta.id.trim()
             ? meta.id.trim()
-            : `match-${index + 1}`;
+            : null;
+      const legacyKey = cleanedSource.startsWith("memory:")
+        ? cleanedSource.slice("memory:".length).split("#chunk:")[0]
+        : (meta.kind === "memory" || meta.type === "memory") ? meta.key : null;
+      const sourceKey = [entry.source_ref?.key, meta.memory_key, legacyKey]
+        .find((key) => typeof key === "string" && key.trim());
       const scoreVal =
         typeof entry.score === "number" && Number.isFinite(entry.score)
           ? entry.score
@@ -46,7 +51,8 @@ export const normalizeRagMatches = (rawMatches) => {
               : null;
       return {
         id: cleanedId,
-        source: cleanedSource || `doc-${index + 1}`,
+        source: cleanedSource || (sourceKey ? `memory:${sourceKey}` : `Source ${index + 1}`),
+        source_ref: sourceKey ? { key: sourceKey } : null,
         text: textVal,
         score: scoreVal,
         url: urlCandidate,
@@ -58,6 +64,7 @@ export const normalizeRagMatches = (rawMatches) => {
 
 const RagContextPanel = ({
   matches,
+  status,
   defaultOpen = false,
   onToggle = null,
   className = "",
@@ -71,7 +78,12 @@ const RagContextPanel = ({
   );
   const navigate = useNavigate();
 
-  if (normalized.length === 0) return null;
+  if (normalized.length === 0) {
+    if (status === "unavailable") {
+      return <p className="rag-context" role="status">Saved context search was unavailable for this reply.</p>;
+    }
+    return null;
+  }
 
   const toggleExpanded = () =>
     setExpanded((value) => {
@@ -122,9 +134,16 @@ const RagContextPanel = ({
               match.metadata && typeof match.metadata.embedding_model === "string"
                 ? match.metadata.embedding_model
                 : null;
-            const memoryKey =
-              (match.metadata && (match.metadata.key || match.metadata.memory_key)) ||
-              null;
+            const memoryKey = match.source_ref?.key;
+            const via = match.metadata?.retrieved_via;
+            const graphMatch = via === "graph";
+            const lexicalMatch = via === "lexical";
+            const fromTimeline = via === "reviewed_timeline" || via === "supporting_source";
+            const scoreLabel = graphMatch ? "graph match" : lexicalMatch ? "word match" : "sim";
+            const scoreTitle = graphMatch ? "Match to a graph name or relationship linked to this memory"
+              : lexicalMatch ? "Word overlap score after chat ranking"
+              : ["Similarity (1 = exact match, 0 = unrelated)", embeddingModel && `Embedding: ${embeddingModel}`]
+                .filter(Boolean).join(". ");
             const eventId =
               (match.metadata && match.metadata.event_id) || null;
             const inspectorRows = [
@@ -132,12 +151,20 @@ const RagContextPanel = ({
               {
                 label: "Reason",
                 value:
-                  similarity !== null
+                  fromTimeline
+                    ? "supporting source for a reviewed, dated relationship"
+                    : graphMatch
+                    ? "A graph name or relationship matched the question and linked to this memory."
+                    : lexicalMatch
+                    ? "matched words in the query to the indexed source"
+                    : similarity !== null
                     ? `retrieved by similarity ${similarity.toFixed(2)}`
                     : "retrieved by chat context search",
               },
-              { label: "Embedding", value: embeddingModel },
+              { label: "Embedding", value: lexicalMatch || graphMatch ? null : embeddingModel },
               { label: "Memory key", value: memoryKey },
+              ...(match.metadata?.reviewed_current ? [{ label: "Source selection", value: "This is the current source for the reviewed relationship." }] : []),
+              ...(match.metadata?.reviewed_timing ? [{ label: "Timing", value: "Selected using the reviewed dates for this question." }] : []),
               { label: "Evidence", value: match.id ? `id ${match.id}` : "" },
               { label: "Next", value: "Open in Knowledge to inspect or edit this source." },
             ];
@@ -170,13 +197,9 @@ const RagContextPanel = ({
                   {similarity !== null && (
                     <span
                       className="rag-score"
-                      title={
-                        embeddingModel
-                          ? `Similarity (1 = exact match, 0 = unrelated). Embedding: ${embeddingModel}`
-                          : "Similarity (1 = exact match, 0 = unrelated)"
-                      }
+                      title={scoreTitle}
                     >
-                      sim {similarity.toFixed(2)}
+                      {scoreLabel} {similarity.toFixed(2)}
                     </span>
                   )}
                   {match.id && (

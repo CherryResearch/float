@@ -3230,25 +3230,29 @@ class InstanceSyncService:
                 conversation_store.delete_conversation(name)
                 deleted_ids.append(sync_id)
         elif section == "memories":
-            store = memory_store.load()
-            changed = False
-            for sync_id in sync_ids:
-                if sync_id not in store:
-                    skipped_ids.append(sync_id)
-                    continue
+            previous = memory_store.load()
+            store = dict(previous)
+            requested = list(dict.fromkeys(sync_ids))
+            removed = set(requested).intersection(previous)
+            for sync_id in removed:
                 store.pop(sync_id, None)
-                changed = True
-                deleted_ids.append(sync_id)
+            if removed:
+                memory_store.save(store, previous=previous)
+            for sync_id in requested:
                 try:
-                    knowledge_store_module.KnowledgeStore().delete_source(
+                    cleaned = knowledge_store_module.KnowledgeStore().delete_source(
                         f"memory:{sync_id}"
                     )
                 except Exception:
+                    partial_ids.append(sync_id)
                     logger.debug(
                         "Failed to delete memory knowledge mirror", exc_info=True
                     )
-            if changed:
-                memory_store.save(store)
+                else:
+                    if sync_id in removed or cleaned:
+                        deleted_ids.append(sync_id)
+                    else:
+                        skipped_ids.append(sync_id)
         elif section == "knowledge":
             store = knowledge_store_module.KnowledgeStore()
             for sync_id in sync_ids:
@@ -3656,7 +3660,8 @@ class InstanceSyncService:
     def _merge_memories(self, payload: Any) -> Dict[str, Any]:
         if not isinstance(payload, list):
             return {"applied": 0, "skipped": 0}
-        store = memory_store.load()
+        previous = memory_store.load()
+        store = dict(previous)
         applied = 0
         skipped = 0
         for record in payload:
@@ -3678,7 +3683,8 @@ class InstanceSyncService:
                 continue
             store[key] = incoming
             applied += 1
-        memory_store.save(store)
+        if applied:
+            memory_store.save(store, previous=previous)
         return {"applied": applied, "skipped": skipped}
 
     def _knowledge_manifest(self) -> List[Dict[str, Any]]:

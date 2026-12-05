@@ -9,7 +9,7 @@ from . import browser
 from . import calendar as calendar_tools
 from . import capability_docs, computer_tools, conversations, crawler
 from . import graph as graph_tools
-from . import local_files, memory, reflections, routing
+from . import local_files, memory, memory_history, reflections, routing, soul
 from . import subchat as subchat_tools
 from . import threads
 from . import tool_help as help_tools
@@ -49,7 +49,9 @@ BUILTIN_TOOLS: Dict[str, Callable[..., Any]] = {
     "compact_conversation_write": conversations.compact_conversation_write,
     "memory.save": memory.legacy_memory_save,
     "remember": memory.remember,
+    soul.TOOL: soul.save_voice_note,
     "recall": memory.recall,
+    "search_memory_history": memory_history.search_memory_history,
     "graph.update": graph_tools.update_graph,
     "graph.query": graph_tools.query_graph,
     "reflect": reflections.reflect,

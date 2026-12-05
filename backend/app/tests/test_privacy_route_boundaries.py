@@ -136,18 +136,21 @@ def test_generated_local_proposal_preserves_local_recall_and_stamps_result(runti
         )
     )
     proposal_id = proposals[0]["id"]
+    assert proposals[0]["args"]["include_source_ref"] is True
     response = client.post(
         "/tools/decision",
         json={
             "request_id": proposal_id,
             "decision": "accept",
             "name": "recall",
+            "args": {"key": "private", "include_source_ref": False},
             "session_id": "privacy-route",
             "message_id": "m1",
         },
     )
     assert response.status_code == 200
     assert PRIVATE in response.text
+    assert response.json()["result"]["data"]["source_ref"] == {"key": "private"}
     receipt = routes._trusted_tool_data_policy(
         app, proposal_id, "privacy-route", "m1", completed=True
     )

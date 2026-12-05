@@ -174,7 +174,10 @@ export const addZonedCalendarMonths = (value, amount, timeZone) => {
   const parts = inputParts(source);
   if (!parts) return null;
   const wallClock = new Date(partsAsUtc(parts));
-  wallClock.setUTCMonth(wallClock.getUTCMonth() + (Number(amount) || 0));
+  const targetMonth = wallClock.getUTCMonth() + (Number(amount) || 0);
+  // Day zero of the following month is the target month's last day.
+  wallClock.setUTCMonth(targetMonth + 1, 0);
+  wallClock.setUTCDate(Math.min(parts.day, wallClock.getUTCDate()));
   const nextInput = `${wallClock.getUTCFullYear()}-${pad(
     wallClock.getUTCMonth() + 1,
   )}-${pad(wallClock.getUTCDate())}T${pad(wallClock.getUTCHours())}:${pad(

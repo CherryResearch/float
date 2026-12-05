@@ -2,6 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import "../styles/KnowledgeViewer.css";
 import FilterBar from "./FilterBar";
+import { DisclosurePanel } from "./ui/UiControls";
+import MemoryConsolidationPanel from "./MemoryConsolidationPanel";
+import MemorySourceHistory, { MemoryHistoryTools } from "./MemorySourceHistory";
 import {
   buildGraphContext,
   buildMemorySearchText,
@@ -17,69 +20,112 @@ import {
 
 const toLocal = (ts) => (ts ? new Date(ts * 1000).toLocaleString() : "-");
 const toLocalDate = (ts) => (ts ? new Date(ts * 1000).toLocaleDateString() : "-");
+const lifecycleLabels = {
+  evergreen: "Keep indefinitely",
+  reviewable: "Review periodically",
+  prunable: "Expire on a date",
+};
+const toLocalInput = (seconds) => {
+  if (!seconds) return "";
+  const date = new Date(seconds * 1000);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+};
+const inputTimestamp = (text, original) => {
+  if (text === toLocalInput(original)) return original ?? null;
+  return text ? new Date(text).getTime() / 1000 : null;
+};
+const isMemorized = (row) => Boolean(row?.vectorize || row?.vectorized_at);
+const recallSelection = {
+  superseded: ["Superseded", "A newer reviewed observation supersedes this source. Chat skips it during automatic recall."],
+  pending: ["Held for review", "This observation is held from automatic recall while its relationship to the confirmed source is under review."],
+  future: ["Future observation", "This observation has a future date. Chat holds it from automatic recall."],
+  unavailable: ["Recall paused", "Float could not verify whether this source is current. Chat holds it from automatic recall."],
+};
 
 const MemoryEditor = ({ item, onClose, onSave }) => {
   const [keyText, setKeyText] = useState(item?.key || "");
-  const [valueText, setValueText] = useState(
-    item && typeof item.value !== "undefined"
-      ? JSON.stringify(item.value, null, 2)
-      : "{}",
+  const creating = !item?.key;
+  const canEditValue = !(item?.encrypted || item?.decrypt_error);
+  const [format, setFormat] = useState(
+    creating || typeof item.value === "string" ? "text" : "json",
   );
+  const [valueText, setValueText] = useState(() => {
+    if (!canEditValue || creating) return "";
+    return format === "text" ? item.value : JSON.stringify(item.value, null, 2);
+  });
   const [importance, setImportance] = useState(item?.importance ?? 1.0);
   const [importanceFloor, setImportanceFloor] = useState(
     item?.importance_floor ?? "",
   );
   const [pinned, setPinned] = useState(!!item?.pinned);
-  const [evergreen, setEvergreen] = useState(item?.evergreen ?? true);
-  const [archived, setArchived] = useState(!!item?.archived);
-  const [sensitivity, setSensitivity] = useState(item?.sensitivity || "mundane");
+  const [lifecycle, setLifecycle] = useState(item?.lifecycle || "evergreen");
+  const [review, setReview] = useState(toLocalInput(item?.review_at));
+  const [expiry, setExpiry] = useState(toLocalInput(item?.decay_at));
+  const tracksExpiry = lifecycle === "prunable" ||
+    (lifecycle === "reviewable" && lifecycle === item?.lifecycle && Boolean(item?.decay_at));
+  const [sensitivity, setSensitivity] = useState(item?.sensitivity || "");
   const [hint, setHint] = useState(item?.hint || "");
-  const [endTime, setEndTime] = useState(
-    item?.end_time ? new Date(item.end_time * 1000).toISOString().slice(0, 16) : "",
-  );
+  const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
-  const canEditValue =
-    !(item?.sensitivity === "secret" && (item?.encrypted || item?.decrypt_error));
 
   const handleSave = async () => {
     const nextKey = keyText.trim();
     if (!nextKey) {
-      alert("Memory key is required");
+      setError("Enter a memory key.");
       return;
     }
-    let parsedValue = item?.value;
-    if (canEditValue) {
+    if (!canEditValue) return;
+    let parsedValue = valueText;
+    if (format === "json") {
       try {
-        parsedValue = JSON.parse(valueText || "null");
+        parsedValue = JSON.parse(valueText);
       } catch {
-        alert("Invalid JSON for value");
+        setError("Enter valid JSON or choose plain text.");
         return;
       }
+    } else if (creating && !valueText.trim()) {
+      setError("Enter a memory value.");
+      return;
     }
-    const floorValue =
-      importanceFloor === "" || importanceFloor === null
-        ? undefined
-        : Number.isNaN(parseFloat(importanceFloor))
-        ? undefined
-        : parseFloat(importanceFloor);
-    const endSeconds = endTime ? Math.floor(new Date(endTime).getTime() / 1000) : null;
+    const payload = { value: parsedValue };
+    if (creating) payload.create_only = true;
+    if (importance !== (item?.importance ?? 1)) payload.importance = importance;
+    const floorValue = importanceFloor === "" ? null : Number(importanceFloor);
+    if (floorValue !== (item?.importance_floor ?? null)) payload.importance_floor = floorValue;
+    if (pinned !== Boolean(item?.pinned)) payload.pinned = pinned;
+    if (sensitivity && sensitivity !== item?.sensitivity) payload.sensitivity = sensitivity;
+    if (hint !== (item?.hint || "")) payload.hint = hint;
+    const scheduleChanged = creating || lifecycle !== item.lifecycle ||
+      review !== toLocalInput(item.review_at) || expiry !== toLocalInput(item.decay_at);
+    if (scheduleChanged) {
+      const reviewAt = inputTimestamp(review, item?.review_at);
+      const decayAt = inputTimestamp(expiry, item?.decay_at);
+      if (lifecycle === "reviewable" && !reviewAt) {
+        setError("Choose a review date.");
+        return;
+      }
+      if ((lifecycle === "prunable" && !decayAt) ||
+          (tracksExpiry && reviewAt && decayAt && reviewAt > decayAt)) {
+        setError("Choose an expiry at or after the review date.");
+        return;
+      }
+      payload.lifecycle = lifecycle;
+      if (lifecycle !== "evergreen") {
+        payload.review_at = reviewAt || decayAt;
+        if (item?.occurs_at) payload.occurs_at = item.occurs_at;
+      }
+      if (tracksExpiry) payload.decay_at = decayAt;
+    }
+    setError("");
     setSaving(true);
     try {
-      const ok = await onSave(
-        {
-          value: parsedValue,
-          importance,
-          importance_floor: floorValue,
-          pinned,
-          evergreen,
-          archived,
-          sensitivity,
-          hint,
-          end_time: endSeconds,
-        },
-        nextKey,
-      );
+      const ok = await onSave(payload, nextKey);
       if (ok !== false) onClose();
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      setError(typeof detail === "string" ? detail : creating && err?.response?.status === 409
+        ? "That key already exists. Choose a different key or edit the existing memory."
+        : "Could not save this memory. Your edits are still here.");
     } finally {
       setSaving(false);
     }
@@ -96,7 +142,9 @@ const MemoryEditor = ({ item, onClose, onSave }) => {
       <div
         className="memory-editor"
         role="dialog"
+        aria-label={creating ? "Add memory" : "Edit memory"}
         aria-modal="true"
+        style={{ maxHeight: "100%", overflowY: "auto" }}
         onClick={(e) => e.stopPropagation()}
       >
         <header className="memory-editor-header">
@@ -104,16 +152,17 @@ const MemoryEditor = ({ item, onClose, onSave }) => {
             <p className="memory-editor-label">Memory key</p>
             <input
               type="text"
+              aria-label="Memory key"
               className="memory-editor-key"
               value={keyText}
               onChange={(e) => setKeyText(e.target.value)}
               placeholder="memory key"
               disabled={saving}
             />
-            <p className="memory-editor-meta">
+            {!creating && <p className="memory-editor-meta">
               Created {toLocal(item?.created_at)} | Updated {toLocal(item?.updated_at)}{" "}
               | Last accessed {toLocal(item?.last_accessed)}
-            </p>
+            </p>}
           </div>
           <button
             type="button"
@@ -128,7 +177,7 @@ const MemoryEditor = ({ item, onClose, onSave }) => {
 
         {item?.decrypt_error && (
           <div className="memory-editor-alert" role="alert">
-            Unable to decrypt this value; editing the content is disabled.
+            Unlock this memory before editing.
           </div>
         )}
 
@@ -162,6 +211,7 @@ const MemoryEditor = ({ item, onClose, onSave }) => {
               onChange={(e) => setSensitivity(e.target.value)}
               title={getSensitivityTooltip(sensitivity)}
             >
+              {creating && <option value="">Automatic</option>}
               {MEMORY_SENSITIVITY_OPTIONS.map((s) => (
                 <option key={s} value={s}>
                   {s}
@@ -179,13 +229,25 @@ const MemoryEditor = ({ item, onClose, onSave }) => {
             />
           </label>
           <label className="memory-field">
-            <span>End time</span>
-            <input
-              type="datetime-local"
-              value={endTime}
-              onChange={(e) => setEndTime(e.target.value)}
-            />
+            <span>Retention</span>
+            <select value={lifecycle} onChange={(e) => setLifecycle(e.target.value)}>
+              {Object.entries(lifecycleLabels).map(([value, label]) => (
+                <option key={value} value={value}>{label}</option>
+              ))}
+            </select>
           </label>
+          {lifecycle !== "evergreen" && (
+            <label className="memory-field">
+              <span>Review date</span>
+              <input type="datetime-local" value={review} onChange={(e) => setReview(e.target.value)} />
+            </label>
+          )}
+          {tracksExpiry && (
+            <label className="memory-field">
+              <span>Expiry date</span>
+              <input type="datetime-local" value={expiry} onChange={(e) => setExpiry(e.target.value)} />
+            </label>
+          )}
           <div className="memory-toggles">
             <label>
               <input
@@ -195,41 +257,33 @@ const MemoryEditor = ({ item, onClose, onSave }) => {
               />
               pinned
             </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={evergreen}
-                onChange={(e) => setEvergreen(!!e.target.checked)}
-              />
-              evergreen
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={archived}
-                onChange={(e) => setArchived(!!e.target.checked)}
-              />
-              archived
-            </label>
           </div>
         </div>
 
+        <label className="memory-field">
+          <span>Value format</span>
+          <select value={format} onChange={(e) => setFormat(e.target.value)} disabled={!canEditValue}>
+            <option value="text">Plain text</option>
+            <option value="json">JSON</option>
+          </select>
+        </label>
         <label className="memory-field memory-value-field">
           <span>Value</span>
           <textarea
-            rows={10}
+            rows={5}
             value={valueText}
             onChange={(e) => setValueText(e.target.value)}
             disabled={!canEditValue}
-            placeholder={canEditValue ? "JSON value" : "Value is redacted (secret)"}
+            placeholder={canEditValue ? "" : "Value hidden"}
           />
         </label>
 
+        {error && <p className="memory-editor-alert" role="alert">{error}</p>}
         <div className="memory-editor-actions">
           <button type="button" className="ghost" onClick={onClose} disabled={saving}>
             Cancel
           </button>
-          <button type="button" onClick={handleSave} disabled={saving}>
+          <button type="button" onClick={handleSave} disabled={saving || !canEditValue}>
             {saving ? "Saving..." : "Save"}
           </button>
         </div>
@@ -238,32 +292,25 @@ const MemoryEditor = ({ item, onClose, onSave }) => {
   );
 };
 
-const MemoryTab = ({ focusKey = null }) => {
+const MemoryTab = ({ focusKey = null, onOpenReview, onReturnToReview }) => {
   const [items, setItems] = useState([]);
   const [filter, setFilter] = useState("");
-  const [editing, setEditing] = useState(null); // { key, value, importance, pinned, importance_floor }
+  const [editing, setEditing] = useState(null);
   const [selectedKey, setSelectedKey] = useState(null);
-  const [showAdd, setShowAdd] = useState(false);
   const [ragBusy, setRagBusy] = useState(false);
   const [ragStatus, setRagStatus] = useState(null);
-  const [newKey, setNewKey] = useState("");
-  const [newValue, setNewValue] = useState("{}");
-  const [newImportance, setNewImportance] = useState(1.0);
-  const [newEvergreen, setNewEvergreen] = useState(true);
-  const [newEnd, setNewEnd] = useState(""); // datetime-local string
-  const [newSensitivity, setNewSensitivity] = useState("mundane");
-  const [newHint, setNewHint] = useState("");
-  const [newPinned, setNewPinned] = useState(false);
-  const [newImportanceFloor, setNewImportanceFloor] = useState("");
   const [sensFilter, setSensFilter] = useState(""); // empty = all
   const [memorizedFilter, setMemorizedFilter] = useState("");
+  const [retentionFilter, setRetentionFilter] = useState("");
   const [dateField, setDateField] = useState("updated_at");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
   const [sortBy, setSortBy] = useState("updated_at");
   const [sortDir, setSortDir] = useState("desc");
-  const [rate, setRate] = useState(0.95);
+  const [showFilters, setShowFilters] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const [loadState, setLoadState] = useState("loading");
+  const loadRequest = useRef(0);
   const [graphContexts, setGraphContexts] = useState({});
   const [graphExpandedKey, setGraphExpandedKey] = useState("");
   const [graphBusy, setGraphBusy] = useState(false);
@@ -272,6 +319,7 @@ const MemoryTab = ({ focusKey = null }) => {
   const [filterBarHeight, setFilterBarHeight] = useState(0);
 
   const load = async (includeArchived = showArchived) => {
+    const requestId = ++loadRequest.current;
     try {
       const res = await axios.get("/api/memory", {
         params: {
@@ -279,6 +327,7 @@ const MemoryTab = ({ focusKey = null }) => {
           include_archived: !!includeArchived,
         },
       });
+      if (requestId !== loadRequest.current) return;
       const rows = (res.data?.items || []).map((it) => ({
         key: it.key,
         value: it.value,
@@ -286,8 +335,10 @@ const MemoryTab = ({ focusKey = null }) => {
         created_at: it.created_at,
         updated_at: it.updated_at,
         last_accessed: it.last_accessed_at ?? it.last_accessed,
-        evergreen: it.evergreen ?? true,
-        end_time: it.end_time ?? null,
+        lifecycle: it.lifecycle || (it.end_time ? "prunable" : it.evergreen === false ? "reviewable" : "evergreen"),
+        occurs_at: it.occurs_at ?? null,
+        review_at: it.review_at ?? it.end_time ?? null,
+        decay_at: it.decay_at ?? null,
         archived: Boolean(it.archived ?? it.pruned_at),
         sensitivity: (it.sensitivity || "mundane").toLowerCase(),
         hint: it.hint || "",
@@ -296,30 +347,36 @@ const MemoryTab = ({ focusKey = null }) => {
         vectorize: !!it.vectorize,
         vectorized_at: it.vectorized_at ?? null,
         rag_excluded: !!it.rag_excluded,
+        recallSelection: recallSelection[it.recall_selection] || null,
         rag_doc_id: it.rag_doc_id ?? null,
         encrypted: !!it.encrypted,
         decrypt_error: !!it.decrypt_error,
       }));
       setItems(rows);
+      setLoadState("ready");
       setGraphContexts({});
       setGraphExpandedKey("");
       setGraphError("");
     } catch {
-      alert("Failed to load memory");
+      if (requestId === loadRequest.current) setLoadState("failed");
     }
   };
 
   useEffect(() => {
-    load(showArchived);
-  }, [showArchived]);
+    const refresh = () => load(showArchived || Boolean(focusKey));
+    refresh();
+    window.addEventListener("float-memory-review-closed", refresh);
+    return () => window.removeEventListener("float-memory-review-closed", refresh);
+  }, [showArchived, focusKey]);
 
+  const returningToReview = Boolean(onReturnToReview);
   useEffect(() => {
-    if (!focusKey) return;
-    const keyStr = String(focusKey);
-    setFilter(keyStr);
-    setSelectedKey(keyStr);
-    setShowArchived(true);
-  }, [focusKey]);
+    setSelectedKey(focusKey ? String(focusKey) : null);
+    if (focusKey && !returningToReview) {
+      setFilter(String(focusKey));
+      setShowArchived(true);
+    }
+  }, [focusKey, returningToReview]);
 
   useEffect(() => {
     const measure = () => {
@@ -334,11 +391,13 @@ const MemoryTab = ({ focusKey = null }) => {
   useEffect(() => {
     if (!selectedKey) return undefined;
     const onKeyDown = (e) => {
-      if (e.key === "Escape") setSelectedKey(null);
+      if (e.key !== "Escape" || editing) return;
+      setSelectedKey(null);
+      onReturnToReview?.();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedKey]);
+  }, [selectedKey, editing, onReturnToReview]);
 
   useEffect(() => {
     setGraphExpandedKey("");
@@ -351,6 +410,11 @@ const MemoryTab = ({ focusKey = null }) => {
     const fromTs = normalizeDateBoundary(dateFrom, "start");
     const toTs = normalizeDateBoundary(dateTo, "end");
     if (q) rows = rows.filter((r) => buildMemorySearchText(r).includes(q));
+    if (retentionFilter === "due") {
+      rows = rows.filter((row) => !row.archived && row.review_at && row.review_at <= Date.now() / 1000);
+    } else if (retentionFilter) {
+      rows = rows.filter((row) => row.lifecycle === retentionFilter);
+    }
     if (sensFilter) rows = rows.filter((r) => r.sensitivity === sensFilter);
     if (memorizedFilter === "memorized") {
       rows = rows.filter((r) => isMemorized(r));
@@ -375,7 +439,6 @@ const MemoryTab = ({ focusKey = null }) => {
       pinned: (r) => (r.pinned ? 1 : 0),
       created_at: (r) => Number(r.created_at || 0),
       updated_at: (r) => Number(r.updated_at || 0),
-      end_time: (r) => Number(r.end_time || 0),
       sensitivity: (r) => r.sensitivity || "mundane",
     };
     const getter = keyMap[sortBy] || keyMap.updated_at;
@@ -392,6 +455,7 @@ const MemoryTab = ({ focusKey = null }) => {
     dateTo,
     filter,
     memorizedFilter,
+    retentionFilter,
     sensFilter,
     sortBy,
     sortDir,
@@ -425,16 +489,11 @@ const MemoryTab = ({ focusKey = null }) => {
     return () => window.clearTimeout(timer);
   }, [selectedKey, filtered.length]);
 
-  const isMemorized = (row) => Boolean(row?.vectorize || row?.vectorized_at);
+  const activeFilters = [sensFilter, memorizedFilter, retentionFilter, dateFrom, dateTo].filter(Boolean).length;
 
   const excludeAllCount = useMemo(() => {
     return filtered.filter((row) => isMemorized(row) && !row.rag_excluded).length;
   }, [filtered]);
-
-  const decayRate = useMemo(() => {
-    const parsed = parseFloat(String(rate));
-    return Number.isFinite(parsed) ? parsed : 0.95;
-  }, [rate]);
 
   const valuePreview = (row) => {
     if (!row) return "";
@@ -451,28 +510,6 @@ const MemoryTab = ({ focusKey = null }) => {
     }
   };
 
-  const upsert = async (key, value, importance, evergreen, end_time, archived, sensitivity, hint, pinned, importanceFloor) => {
-    try {
-      const payload = {
-        value,
-        importance,
-        evergreen,
-        end_time,
-        archived,
-        sensitivity,
-        hint,
-      };
-      if (typeof pinned === 'boolean') payload.pinned = pinned;
-      if (importanceFloor !== undefined) payload.importance_floor = importanceFloor;
-      await axios.post(`/api/memory/${encodeURIComponent(key)}`, payload);
-      await load();
-      return true;
-    } catch {
-      alert("Save failed");
-      return false;
-    }
-  };
-
   const renameKey = async (currentKey, nextKey) => {
     const trimmed = String(nextKey || "").trim();
     if (!trimmed) {
@@ -481,15 +518,16 @@ const MemoryTab = ({ focusKey = null }) => {
     }
     if (trimmed === currentKey) return true;
     try {
-      await axios.post(`/api/memory/${encodeURIComponent(currentKey)}/rename`, {
+      const response = await axios.post(`/api/memory/${encodeURIComponent(currentKey)}/rename`, {
         new_key: trimmed,
       });
+      if (response.data?.retrieval_warning) setRagStatus({ status: response.data.retrieval_warning });
       setSelectedKey((prev) => (prev === currentKey ? trimmed : prev));
       return true;
     } catch (err) {
       const status = err?.response?.status;
       if (status === 409) {
-        alert("That memory key already exists.");
+        alert(err?.response?.data?.detail || "That memory key already exists.");
       } else if (status === 404) {
         alert("Memory not found.");
       } else {
@@ -501,7 +539,7 @@ const MemoryTab = ({ focusKey = null }) => {
 
   const remove = async (key) => {
     const ok = window.confirm(
-      `Delete "${key}"?\n\nThis removes it from the memory store and deletes any stored vectors for it.`,
+      `Permanently delete "${key}", its saved wording history and its search index entry?`,
     );
     if (!ok) return;
     try {
@@ -515,25 +553,17 @@ const MemoryTab = ({ focusKey = null }) => {
 
   const setArchivedForKey = async (key, archived) => {
     try {
-      await axios.post(`/api/memory/${encodeURIComponent(key)}/archive`, {
+      const response = await axios.post(`/api/memory/${encodeURIComponent(key)}/archive`, {
         archived: !!archived,
       });
       await load();
+      setRagStatus({ status: response.data?.retrieval_warning || (archived ? "Memory archived." : "Memory restored.") });
       if (archived && !showArchived) {
         setSelectedKey((prev) => (prev === key ? null : prev));
       }
     } catch (err) {
       console.error("archive failed", err);
       alert("Archive failed");
-    }
-  };
-
-  const runDecay = async () => {
-    try {
-      await axios.post("/api/memory/decay", { rate: decayRate });
-      await load();
-    } catch {
-      alert("Decay failed");
     }
   };
 
@@ -549,8 +579,9 @@ const MemoryTab = ({ focusKey = null }) => {
       setRagStatus(res.data || null);
       await load();
     } catch (err) {
-      console.error("memorize failed", err);
-      alert("Memorize failed");
+      const detail = err?.response?.data?.detail;
+      setRagStatus({ status: typeof detail === "string" ? detail : "Could not update the search index." });
+      await load();
     } finally {
       setRagBusy(false);
     }
@@ -679,20 +710,15 @@ const MemoryTab = ({ focusKey = null }) => {
               <button
                 type="button"
                 className="chip memory-chip"
-                onClick={rehydrateRag}
-                disabled={ragBusy}
-                title="Memorize all eligible memories so they can be found via semantic search"
+                onClick={() => setEditing({})}
               >
-                {ragBusy ? "working..." : "memorize all"}
+                Add memory
               </button>
-              <button
-                type="button"
-                className="chip memory-chip"
-                onClick={excludeAllFiltered}
-                disabled={ragBusy || excludeAllCount === 0}
-                title="Exclude all memorized memories in the current filter from default retrieval (keeps them stored + memorized)"
-              >
-                exclude all
+              <MemoryConsolidationPanel onOpenReview={onOpenReview} onSelectSource={setSelectedKey} />
+              <button type="button" className="chip memory-chip"
+                aria-expanded={showFilters} aria-controls="memory-filters"
+                onClick={() => setShowFilters((open) => !open)}>
+                Filters{activeFilters ? ` (${activeFilters})` : ""}
               </button>
               <label className="memory-toggle">
                 <input
@@ -702,24 +728,8 @@ const MemoryTab = ({ focusKey = null }) => {
                 />
                 show archived
               </label>
-              <button
-                type="button"
-                className="chip memory-chip"
-                onClick={runDecay}
-                title={`Decay active memories (rate ${decayRate.toFixed(2)})`}
-              >
-                decay
-              </button>
-              <button
-                type="button"
-                className="chip memory-chip"
-                onClick={() => setShowAdd((v) => !v)}
-                title={showAdd ? "Close Add / Update panel" : "Open Add / Update panel"}
-              >
-                {showAdd ? "close" : "add"}
-              </button>
-              {ragStatus && (
-                <span className="status-note">
+              {ragStatus && !selected && (
+                <span className="status-note" role="status">
                   {typeof ragStatus.reindexed === "number"
                     ? `memorized ${ragStatus.reindexed}`
                     : ragStatus.status || "updated"}
@@ -728,7 +738,23 @@ const MemoryTab = ({ focusKey = null }) => {
             </div>
           }
         >
-          <div className="memory-filter-row">
+          {showFilters && <div className="memory-filter-row" id="memory-filters">
+            <label className="memory-filter-label memory-mobile-sort">
+              Sort by
+              <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+                <option value="updated_at">Updated</option>
+                <option value="key">Key</option>
+                <option value="sensitivity">Sensitivity</option>
+                <option value="created_at">Created</option>
+              </select>
+            </label>
+            <label className="memory-filter-label memory-mobile-sort">
+              Sort order
+              <select value={sortDir} onChange={(e) => setSortDir(e.target.value)}>
+                <option value="asc">Ascending</option>
+                <option value="desc">Descending</option>
+              </select>
+            </label>
             <label className="memory-filter-label">
               <span title="Filter by the stored sensitivity label. Protected and secret stay local by default.">
                 sensitivity
@@ -741,7 +767,7 @@ const MemoryTab = ({ focusKey = null }) => {
               </select>
             </label>
             <label className="memory-filter-label">
-              memorized
+              search index
               <select
                 value={memorizedFilter}
                 onChange={(e) => setMemorizedFilter(e.target.value)}
@@ -752,12 +778,23 @@ const MemoryTab = ({ focusKey = null }) => {
               </select>
             </label>
             <label className="memory-filter-label">
+              retention
+              <select value={retentionFilter} onChange={(e) => setRetentionFilter(e.target.value)}>
+                <option value="">all</option>
+                <option value="due">Review due</option>
+                {Object.entries(lifecycleLabels).map(([value, label]) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="memory-filter-label">
               date field
               <select value={dateField} onChange={(e) => setDateField(e.target.value)}>
                 <option value="updated_at">updated</option>
                 <option value="created_at">created</option>
                 <option value="last_accessed">accessed</option>
-                <option value="end_time">end</option>
+                <option value="review_at">review due</option>
+                <option value="decay_at">expiry</option>
               </select>
             </label>
             <label className="memory-filter-label memory-filter-date">
@@ -776,127 +813,28 @@ const MemoryTab = ({ focusKey = null }) => {
                 onChange={(e) => setDateTo(e.target.value)}
               />
             </label>
-          </div>
+              <button
+                type="button"
+                className="chip memory-chip"
+                onClick={rehydrateRag}
+                disabled={ragBusy}
+                title="Index all eligible memories for semantic search"
+              >
+                {ragBusy ? "working..." : "Index all eligible"}
+              </button>
+              <button
+                type="button"
+                className="chip memory-chip"
+                onClick={excludeAllFiltered}
+                disabled={ragBusy || excludeAllCount === 0}
+                title="Exclude all memorized memories in the current filter from default retrieval (keeps them stored + memorized)"
+              >
+                Exclude filtered
+              </button>
+              <MemoryHistoryTools onSelectSource={setSelectedKey} sourceRevision={items} />
+          </div>}
         </FilterBar>
       </div>
-
-      {showAdd && (
-        <div className="memory-add" style={{ marginBottom: 12 }}>
-          <div className="memory-add-header">
-            <h3>Add / Update</h3>
-            <span className="memory-decay">
-              decay rate
-              <input
-                type="number"
-                min={0}
-                max={1}
-                step={0.01}
-                value={rate}
-                onChange={(e) => setRate(e.target.value)}
-              />
-            </span>
-          </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <input
-            type="text"
-            placeholder="key"
-            value={newKey}
-            onChange={(e) => setNewKey(e.target.value)}
-            style={{ minWidth: 160 }}
-          />
-          <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            evergreen
-            <input type="checkbox" checked={newEvergreen} onChange={(e) => setNewEvergreen(!!e.target.checked)} />
-          </label>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            pinned
-            <input type="checkbox" checked={newPinned} onChange={(e) => setNewPinned(!!e.target.checked)} />
-          </label>
-          <label>
-            floor
-            <input
-              type="number"
-              min={0}
-              step={0.1}
-              value={newImportanceFloor}
-              onChange={(e) => setNewImportanceFloor(e.target.value)}
-              placeholder="importance floor"
-              style={{ width: 120 }}
-            />
-          </label>
-          <label>
-            end
-            <input type="datetime-local" value={newEnd} onChange={(e) => setNewEnd(e.target.value)} />
-          </label>
-          <label>
-            <span title={getSensitivityTooltip(newSensitivity)}>sensitivity</span>
-            <select
-              value={newSensitivity}
-              onChange={(e) => setNewSensitivity(e.target.value)}
-              title={getSensitivityTooltip(newSensitivity)}
-            >
-              {MEMORY_SENSITIVITY_OPTIONS.map((s) => (
-                <option key={s} value={s}>{s}</option>
-              ))}
-            </select>
-          </label>
-          <input
-            type="text"
-            placeholder="hint (optional)"
-            value={newHint}
-            onChange={(e) => setNewHint(e.target.value)}
-            style={{ minWidth: 160 }}
-          />
-          <input
-            type="number"
-            step={0.1}
-            min={0}
-            max={999}
-            placeholder="importance"
-            value={newImportance}
-            onChange={(e) => setNewImportance(parseFloat(e.target.value || "1.0"))}
-            style={{ width: 120 }}
-          />
-          <textarea
-            placeholder='value (JSON)'
-            value={newValue}
-            onChange={(e) => setNewValue(e.target.value)}
-            rows={2}
-            style={{ flex: 1 }}
-          />
-          <button
-            onClick={() => {
-              try {
-                const parsed = JSON.parse(newValue || "null");
-                const endSecs = newEnd ? Math.floor(new Date(newEnd).getTime() / 1000) : undefined;
-                let floorValue;
-                if (newImportanceFloor === "") {
-                  floorValue = undefined;
-                } else {
-                  const parsedFloor = parseFloat(newImportanceFloor);
-                  floorValue = Number.isNaN(parsedFloor) ? undefined : parsedFloor;
-                }
-                upsert(newKey, parsed, newImportance, newEvergreen, endSecs, false, newSensitivity, newHint, newPinned, floorValue);
-                setNewKey("");
-                setNewValue("{}");
-                setNewEvergreen(true);
-                setNewPinned(false);
-                setNewImportanceFloor("");
-                setNewEnd("");
-                setNewSensitivity("mundane");
-                setNewHint("");
-              } catch {
-                alert("Invalid JSON for value");
-              }
-            }}
-          >
-            Save
-          </button>
-          </div>
-        </div>
-      )}
-
-      {/* additional controls could go here if needed */}
 
       <div className="memory-table-pane">
         <table className="memory-table">
@@ -910,6 +848,11 @@ const MemoryTab = ({ focusKey = null }) => {
           </tr>
         </thead>
         <tbody>
+          {loadState === "failed" ? (
+            <tr><td colSpan={5} role="alert">Could not load memories. <button type="button" onClick={() => load()}>Retry</button></td></tr>
+          ) : !filtered.length && (
+            <tr><td colSpan={5} role="status">{loadState === "loading" ? "Loading memories…" : items.length ? "No memories match these filters." : "No memories to show."}</td></tr>
+          )}
           {filtered.map((row) => (
             <tr
               key={row.key}
@@ -917,18 +860,24 @@ const MemoryTab = ({ focusKey = null }) => {
               className={selectedKey === row.key ? "selected" : ""}
               onClick={() => setSelectedKey((prev) => (prev === row.key ? null : row.key))}
             >
-              <td>{row.key}</td>
+              <td>
+                <button type="button" className="memory-key-link" aria-label={`View details for ${row.key}`} onClick={(e) => { e.stopPropagation(); setSelectedKey(row.key); }}>
+                  {row.key}
+                </button>
+                {row.archived ? " · Archived" : row.review_at && row.review_at <= Date.now() / 1000 ? " · Review due" : ""}
+                {row.recallSelection && <small className="status-note" title={row.recallSelection[1]}> · {row.recallSelection[0]}</small>}
+              </td>
               <td title={getSensitivityTooltip(row.sensitivity)}>
                 <span className={`sens-badge sens-${row.sensitivity}`}>{row.sensitivity}</span>
                 {row.hint && <span className="hint-badge" title={`hint: ${row.hint}`}>?</span>}
                 {isMemorized(row) && (
-                  <span className="memory-status-badge" title="Memorized (stored for retrieval)">
-                    mem
+                  <span className="memory-status-badge" title="In the search index">
+                    indexed
                   </span>
                 )}
                 {row.rag_excluded && (
                   <span className="memory-status-badge" title="Excluded from default retrieval">
-                    excl
+                    excluded
                   </span>
                 )}
               </td>
@@ -948,56 +897,10 @@ const MemoryTab = ({ focusKey = null }) => {
                     title="Edit: update this memory"
                     onClick={(e) => {
                       e.stopPropagation();
-                      setEditing({
-                        ...row,
-                        valueText: JSON.stringify(row.value, null, 2),
-                      });
+                      setEditing(row);
                     }}
                   >
                     Edit
-                  </button>
-                  <button
-                    type="button"
-                    className="chip memory-chip"
-                    title={
-                      isMemorized(row)
-                        ? "Forget: delete vectors (keep memory stored)"
-                        : "Memorize: add vectors for retrieval"
-                    }
-                    disabled={ragBusy}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setMemorizedForKey(row.key, !isMemorized(row));
-                    }}
-                  >
-                    {isMemorized(row) ? "Forget" : "Memorize"}
-                  </button>
-                  <button
-                    type="button"
-                    className="chip memory-chip"
-                    title={
-                      row.rag_excluded
-                        ? "Include: allow retrieval again"
-                        : "Exclude: keep memorized but omit from default retrieval"
-                    }
-                    disabled={!isMemorized(row) || ragBusy}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setExcludedForKey(row.key, !row.rag_excluded);
-                    }}
-                  >
-                    {row.rag_excluded ? "Include" : "Exclude"}
-                  </button>
-                  <button
-                    type="button"
-                    className="chip memory-chip"
-                    title="Delete: remove from memory store and delete vectors"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      remove(row.key);
-                    }}
-                  >
-                    Delete
                   </button>
                 </div>
               </td>
@@ -1011,7 +914,7 @@ const MemoryTab = ({ focusKey = null }) => {
         <div
           className="memory-details-overlay"
           role="presentation"
-          onClick={() => setSelectedKey(null)}
+          onClick={() => { setSelectedKey(null); onReturnToReview?.(); }}
         >
           <aside
             className="memory-details-pane floating"
@@ -1024,42 +927,55 @@ const MemoryTab = ({ focusKey = null }) => {
                 <p className="memory-editor-label">Selected memory</p>
                 <h3 className="memory-editor-title">{selected.key}</h3>
               </div>
+              {onReturnToReview && (
+                <button type="button" className="chip memory-chip" onClick={() => {
+                  setSelectedKey(null);
+                  onReturnToReview();
+                }}>Back to review</button>
+              )}
               <button
                 type="button"
                 className="memory-details-close"
                 aria-label="Close memory details"
-                onClick={() => setSelectedKey(null)}
+                onClick={() => { setSelectedKey(null); onReturnToReview?.(); }}
               >
                 &times;
               </button>
             </header>
+
+            <div className="memory-details-value">
+              <p className="memory-editor-label">{selected.recallSelection ? "Saved source" : "Current value"}</p>
+              {selected.recallSelection && <p className="status-note">{selected.recallSelection[1]}</p>}
+              {selected.sensitivity === "secret" && (selected.encrypted || selected.decrypt_error) ? (
+                <p className="status-note">
+                  Secret value hidden{selected.hint ? ` (hint: ${selected.hint})` : ""}.
+                </p>
+              ) : (
+                <pre>{typeof selected.value === "string" ? selected.value : JSON.stringify(selected.value, null, 2)}</pre>
+              )}
+            </div>
 
             <div className="memory-details-actions">
               <button
                 type="button"
                 className="chip memory-chip"
                 title="Edit: update value + metadata"
-                onClick={() =>
-                  setEditing({
-                    ...selected,
-                    valueText: JSON.stringify(selected.value, null, 2),
-                  })
-                }
+                onClick={() => setEditing(selected)}
               >
                 Edit
               </button>
               <button
                 type="button"
                 className="chip memory-chip"
-                disabled={ragBusy}
+                disabled={ragBusy || selected.archived}
                 onClick={() => setMemorizedForKey(selected.key, !isMemorized(selected))}
                 title={
                   isMemorized(selected)
-                    ? "Forget: delete vectors (keep memory stored)"
-                    : "Memorize: add vectors for retrieval"
+                    ? "Remove from search index and keep the saved memory"
+                    : "Add the saved memory to semantic search"
                 }
               >
-                {isMemorized(selected) ? "Forget" : "Memorize"}
+                {isMemorized(selected) ? "Remove from index" : "Index for recall"}
               </button>
               <button
                 type="button"
@@ -1072,14 +988,14 @@ const MemoryTab = ({ focusKey = null }) => {
                     : "Exclude: keep memorized but omit from default retrieval"
                 }
               >
-                {selected.rag_excluded ? "Include" : "Exclude"}
+                {selected.rag_excluded ? "Allow in chat" : "Exclude from chat"}
               </button>
               <button
                 type="button"
                 className="chip memory-chip"
                 title={
                   selected.archived
-                    ? "Unarchive: restore to default view + retrieval"
+                    ? "Restore to active memory and reapply previous indexing settings"
                     : "Archive: hide from default view + retrieval"
                 }
                 onClick={() => setArchivedForKey(selected.key, !selected.archived)}
@@ -1116,14 +1032,21 @@ const MemoryTab = ({ focusKey = null }) => {
               </button>
             </div>
 
+            <div className="memory-details-section">
+              <MemorySourceHistory key={selected.key} memoryKey={selected.key} updatedAt={selected.updated_at}
+                onSelectSource={setSelectedKey} />
+            </div>
+
+            {ragStatus?.status && <p role="status">{ragStatus.status}</p>}
+            <DisclosurePanel title="Retention, recall and timestamps">
             <dl className="memory-detail-grid">
               <div>
-                <dt title="Whether this item is stored in the retrieval index">memorized</dt>
-                <dd>{isMemorized(selected) ? "yes" : "no"}</dd>
+                <dt>Search index</dt>
+                <dd>{isMemorized(selected) ? "Indexed" : "Off"}</dd>
               </div>
               <div>
-                <dt title="Exclude from default retrieval (keeps it stored)">excluded</dt>
-                <dd>{selected.rag_excluded ? "yes" : "no"}</dd>
+                <dt>Automatic recall</dt>
+                <dd>{selected.archived ? "Archived" : selected.rag_excluded ? "Excluded" : selected.recallSelection?.[0] || "Allowed by this memory"}</dd>
               </div>
               <div>
                 <dt title="Archived memories are hidden from default retrieval">archived</dt>
@@ -1138,7 +1061,7 @@ const MemoryTab = ({ focusKey = null }) => {
                 <dd>{Number(selected.importance || 0).toFixed(2)}</dd>
               </div>
               <div>
-                <dt title="Minimum importance after decay">floor</dt>
+                <dt title="Minimum importance used for ranking">floor</dt>
                 <dd>
                   {selected.importance_floor != null
                     ? Number(selected.importance_floor).toFixed(2)
@@ -1146,16 +1069,20 @@ const MemoryTab = ({ focusKey = null }) => {
                 </dd>
               </div>
               <div>
-                <dt title="Pinned memories do not decay">pinned</dt>
+                <dt title="Prioritize this memory in retrieval">pinned</dt>
                 <dd>{selected.pinned ? "yes" : "no"}</dd>
               </div>
               <div>
-                <dt title="Evergreen memories are retained longer">evergreen</dt>
-                <dd>{selected.evergreen ? "yes" : "no"}</dd>
+                <dt>Retention</dt>
+                <dd>{lifecycleLabels[selected.lifecycle] || selected.lifecycle}</dd>
               </div>
               <div>
-                <dt title="Optional expiry timestamp (local)">end</dt>
-                <dd>{selected.end_time ? toLocal(selected.end_time) : "-"}</dd>
+                <dt>Review due</dt>
+                <dd>{toLocal(selected.review_at)}</dd>
+              </div>
+              <div>
+                <dt>Expires</dt>
+                <dd>{toLocal(selected.decay_at)}</dd>
               </div>
               <div>
                 <dt title="Created timestamp (local)">created</dt>
@@ -1175,17 +1102,7 @@ const MemoryTab = ({ focusKey = null }) => {
               </div>
             </dl>
 
-            <div className="memory-details-value">
-              <p className="memory-editor-label">value</p>
-              {selected.sensitivity === "secret" && (selected.encrypted || selected.decrypt_error) ? (
-                <p className="status-note">
-                  Secret value hidden{selected.hint ? ` (hint: ${selected.hint})` : ""}.
-                </p>
-              ) : (
-                <pre>{JSON.stringify(selected.value, null, 2)}</pre>
-              )}
-            </div>
-
+            </DisclosurePanel>
             <div className="memory-details-section">
               <div className="memory-section-header">
                 <p className="memory-editor-label">graph context</p>
@@ -1312,33 +1229,21 @@ const MemoryTab = ({ focusKey = null }) => {
             </div>
           </aside>
         </div>
-      ) : (
-        <p className="status-note">Select a memory row to see details.</p>
-      )}
+      ) : null}
 
       {editing && (
         <MemoryEditor
           item={editing}
           onClose={() => setEditing(null)}
           onSave={async (payload, nextKey) => {
-            let targetKey = editing.key;
-            if (nextKey && nextKey !== editing.key) {
+            if (editing.key && nextKey !== editing.key) {
               const renamed = await renameKey(editing.key, nextKey);
               if (!renamed) return false;
-              targetKey = nextKey;
+              setEditing((current) => current && { ...current, key: nextKey });
             }
-            return upsert(
-              targetKey,
-              payload.value,
-              payload.importance,
-              payload.evergreen,
-              payload.end_time,
-              payload.archived,
-              payload.sensitivity,
-              payload.hint,
-              payload.pinned,
-              payload.importance_floor,
-            );
+            await axios.post(`/api/memory/${encodeURIComponent(nextKey)}`, payload);
+            await load();
+            return true;
           }}
         />
       )}

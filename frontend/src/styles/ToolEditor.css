@@ -11,14 +11,16 @@
 }
 
 .tool-editor {
+  /* Keep secondary text readable on the opaque panel in every built-in theme. */
+  --tool-editor-muted: color-mix(in srgb, var(--color-text-muted) 80%, var(--color-text) 20%);
   width: min(720px, 96vw);
-  background: color-mix(in srgb, var(--color-surface, #0f1324) 80%, transparent);
+  background: var(--color-surface);
   border: 1px solid var(--color-border, rgba(255, 255, 255, 0.12));
   border-radius: 16px;
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
   padding: 20px;
   position: relative;
-  color: var(--color-text, #e9e9f1);
+  color: var(--color-text);
   display: flex;
   flex-direction: column;
   max-height: calc(100vh - 48px);
@@ -41,26 +43,26 @@
 
 .tool-editor-label {
   font-size: 0.85rem;
-  color: var(--color-muted, #99a1b3);
+  color: var(--tool-editor-muted, var(--color-text-muted));
   margin: 0;
 }
 
 .tool-editor-title {
   font-size: 1.25rem;
   margin: 2px 0;
-  color: var(--color-text, #f5f7ff);
+  color: var(--color-text);
 }
 
 .tool-editor-meta {
   margin: 0;
-  color: var(--color-muted, #a3acc3);
+  color: var(--tool-editor-muted, var(--color-text-muted));
   font-size: 0.85rem;
 }
 
 .tool-editor-close {
   border: 0;
   background: transparent;
-  color: var(--color-text, #eaeffd);
+  color: var(--color-text);
   font-size: 1.4rem;
   cursor: pointer;
   line-height: 1;
@@ -86,17 +88,20 @@
   gap: 6px;
 }
 
-.tool-field span {
+.tool-field > span,
+.tool-args-header > span,
+.tool-boolean-field > span {
   font-size: 0.9rem;
-  color: var(--color-muted, #9aa3ba);
+  color: var(--tool-editor-muted, var(--color-text-muted));
 }
 
 .tool-field input,
 .tool-field textarea,
 .tool-field select {
+  box-sizing: border-box;
   width: 100%;
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--color-text, #f0f3ff);
+  background: var(--color-background-secondary);
+  color: var(--color-text);
   border: 1px solid var(--color-border, rgba(255, 255, 255, 0.15));
   border-radius: 10px;
   padding: 10px 12px;
@@ -104,8 +109,20 @@
   font-size: 0.95rem;
 }
 
-.tool-field select {
-  appearance: none;
+.tool-field input::placeholder,
+.tool-field textarea::placeholder {
+  color: var(--tool-editor-muted, var(--color-text-muted));
+  opacity: 1;
+}
+
+.tool-field select option {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.tool-editor :is(button, input, textarea, select):focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
 }
 
 .tool-field textarea {
@@ -133,9 +150,9 @@
 }
 
 .tool-advanced-toggle {
-  border: 1px solid rgba(255, 255, 255, 0.15);
+  border: 1px solid var(--color-border);
   background: transparent;
-  color: var(--color-muted, #a4acc2);
+  color: var(--tool-editor-muted, var(--color-text-muted));
   padding: 6px 10px;
   border-radius: 999px;
   cursor: pointer;
@@ -143,14 +160,14 @@
 }
 
 .tool-advanced-toggle:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--color-neutral);
 }
 
 .tool-args-view-toggle {
   display: inline-flex;
   gap: 6px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: var(--color-background-secondary);
+  border: 1px solid var(--color-border);
   border-radius: 999px;
   padding: 4px;
 }
@@ -158,7 +175,7 @@
 .tool-args-view-toggle button {
   border: none;
   background: transparent;
-  color: var(--color-muted, #a3acc3);
+  color: var(--tool-editor-muted, var(--color-text-muted));
   padding: 6px 10px;
   border-radius: 999px;
   cursor: pointer;
@@ -166,18 +183,18 @@
 }
 
 .tool-args-view-toggle button.active {
-  background: rgba(255, 255, 255, 0.12);
-  color: var(--color-text, #f4f6ff);
+  background: var(--color-neutral);
+  color: var(--color-text);
 }
 
 .tool-field-description {
-  color: var(--color-muted, #99a1b3);
+  color: var(--tool-editor-muted, var(--color-text-muted));
   font-size: 0.8rem;
 }
 
 .tool-catalog-card {
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--color-border);
+  background: var(--color-background-secondary);
   border-radius: 14px;
   padding: 14px;
   display: flex;
@@ -203,19 +220,19 @@
   font-size: 0.75rem;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: var(--color-muted, #8f97ab);
+  color: var(--tool-editor-muted, var(--color-text-muted));
 }
 
 .tool-catalog-summary,
 .tool-catalog-description {
   margin: 0;
-  color: var(--color-text, #eef2ff);
+  color: var(--color-text);
   font-size: 0.92rem;
   line-height: 1.45;
 }
 
 .tool-catalog-description {
-  color: color-mix(in srgb, var(--color-text, #eef2ff) 82%, transparent);
+  color: color-mix(in srgb, var(--color-text) 82%, transparent);
 }
 
 .tool-catalog-badges,
@@ -234,21 +251,21 @@
 }
 
 .tool-catalog-badge {
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  color: var(--color-text, #eef2ff);
-  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--color-border);
+  color: var(--color-text);
+  background: var(--color-background-secondary);
 }
 
 .tool-catalog-badge--warning {
   background: rgba(255, 210, 109, 0.12);
   border-color: rgba(255, 210, 109, 0.28);
-  color: #ffe09a;
+  color: var(--color-text);
 }
 
 .tool-catalog-chip {
   background: rgba(126, 196, 167, 0.12);
   border: 1px solid rgba(126, 196, 167, 0.22);
-  color: color-mix(in srgb, var(--color-text, #eef2ff) 88%, transparent);
+  color: color-mix(in srgb, var(--color-text) 88%, transparent);
 }
 
 .tool-catalog-row {
@@ -260,14 +277,14 @@
 
 .tool-catalog-row > span {
   font-size: 0.82rem;
-  color: var(--color-muted, #9aa3ba);
+  color: var(--tool-editor-muted, var(--color-text-muted));
   padding-top: 2px;
 }
 
 .tool-catalog-list {
   margin: 0;
   padding-left: 18px;
-  color: color-mix(in srgb, var(--color-text, #eef2ff) 88%, transparent);
+  color: color-mix(in srgb, var(--color-text) 88%, transparent);
 }
 
 .tool-catalog-list li + li {
@@ -289,14 +306,14 @@
 
 .tool-field-error {
   margin-top: 6px;
-  color: #ffb4b4;
+  color: color-mix(in srgb, var(--color-error) 90%, var(--color-text) 10%);
   font-size: 0.85rem;
 }
 
 .tool-schedule-panel {
   margin-top: 14px;
   padding-top: 14px;
-  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  border-top: 1px solid var(--color-border);
 }
 
 .tool-schedule-header {
@@ -310,15 +327,15 @@
 .tool-schedule-panel h4 {
   margin: 0;
   font-size: 0.95rem;
-  color: var(--color-text, #f5f7ff);
+  color: var(--color-text);
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
 
 .tool-schedule-advanced-toggle {
-  border: 1px solid rgba(255, 255, 255, 0.15);
+  border: 1px solid var(--color-border);
   background: transparent;
-  color: var(--color-muted, #a4acc2);
+  color: var(--tool-editor-muted, var(--color-text-muted));
   padding: 6px 10px;
   border-radius: 999px;
   cursor: pointer;
@@ -327,7 +344,7 @@
 }
 
 .tool-schedule-advanced-toggle:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--color-neutral);
 }
 
 .tool-schedule-grid {
@@ -373,9 +390,9 @@
 }
 
 .tool-nudges button {
-  border: 1px solid rgba(255, 255, 255, 0.15);
+  border: 1px solid var(--color-border);
   background: transparent;
-  color: var(--color-muted, #a4acc2);
+  color: var(--tool-editor-muted, var(--color-text-muted));
   padding: 6px 10px;
   border-radius: 999px;
   cursor: pointer;
@@ -384,7 +401,7 @@
 }
 
 .tool-nudges button:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--color-neutral);
 }
 
 .tool-schedule-grid .tool-field textarea {
@@ -404,12 +421,12 @@
 .tool-editor-hint {
   margin-top: 6px;
   font-size: 0.85rem;
-  color: color-mix(in srgb, var(--color-muted, #9aa3ba) 90%, transparent);
+  color: var(--tool-editor-muted, var(--color-text-muted));
   display: block;
 }
 
 .tool-editor-error {
-  color: #ffb4b4;
+  color: color-mix(in srgb, var(--color-error) 90%, var(--color-text) 10%);
   margin: 6px 0 0;
   font-size: 0.9rem;
 }
@@ -428,18 +445,19 @@
   border-radius: 10px;
   cursor: pointer;
   font-weight: 600;
-  background: var(--color-primary, #7ec4a7);
-  color: #0b0f1a;
+  background: var(--control-primary-bg);
+  color: var(--control-primary-text);
 }
 
 .tool-editor-actions button.secondary {
-  background: color-mix(in srgb, var(--color-accent, #c8b5ff) 80%, #0f1324 20%);
-  color: #0b0f1a;
+  background: var(--color-neutral);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
 }
 
 .tool-editor-actions button.ghost {
   background: transparent;
-  color: var(--color-muted, #a4acc2);
+  color: var(--tool-editor-muted, var(--color-text-muted));
   border: 1px solid var(--color-border, rgba(255, 255, 255, 0.15));
 }
 

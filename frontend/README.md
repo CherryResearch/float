@@ -4,7 +4,7 @@ This is the frontend for the Float project, a latent-thought based learning agen
 
 ## Overview
 
-The frontend is built using **React**, providing a modern and responsive user interface for interacting with the backend services. Previous Vue components have been removed. It includes components for managing model context, adding messages and tools, displaying chat interactions, and a simple data visualization view powered by **D3**.
+The React app brings together Chat, conversation history, the Agent Console, and Knowledge. Open the Visualizations tab in Knowledge to explore the graph stored by the backend.
 
 ## Project Structure
 
@@ -13,16 +13,14 @@ frontend/
 │
 ├── src/
 │   ├── components/
-│   │   ├── forms/
-│   │   │   ├── MessageForm.jsx
-│   │   │   ├── ToolForm.jsx
-│   │   ├── ContextManager.jsx
+│   │   ├── KnowledgeViewer.jsx
+│   │   ├── KnowledgeVisualizationsTab.jsx
 │   │   ├── HistorySidebar.jsx
 │   │   ├── AgentConsole.jsx
 │   │   ├── Chat.jsx
 │   │   ├── App.jsx
 │   ├── utils/
-│   │   ├── apiClient.js
+│   │   ├── proxy.js
 │   ├── styles/
 │   ├── main.jsx
 │
@@ -51,15 +49,6 @@ frontend/
 
 ### Configuration
 
-The frontend reads `VITE_API_BASE_URL` from your `.env` file to determine where
-API requests should be sent. Set this variable to the backend URL (default
-`http://localhost:8000`).
-
-## Key Features
-
-- **Model Context Management**: Manage and display the current model context.
-- **Message and Tool Forms**: Add messages and tools to the context.
-- **Responsive UI**: Modern design with React.
-- **Data Visualization**: The `Visualization` component renders demo charts using D3.
+The shared proxy helper defaults to `/api` and accepts `VITE_API_BASE_URL` at build time. The development server proxies same-origin API requests to the backend.
 
 For more information, refer to the backend documentation and the main project README.

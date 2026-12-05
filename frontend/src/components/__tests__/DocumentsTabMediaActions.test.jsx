@@ -177,7 +177,7 @@ describe("DocumentsTab media actions", () => {
     await waitFor(() => {
       expect(axios.delete).toHaveBeenCalledWith("/api/attachments/hash-owl");
     });
-    expect(await screen.findByText(/No uploads yet/i)).toBeInTheDocument();
+    expect(await screen.findByText(/No files yet/i)).toBeInTheDocument();
   });
 
   it("requires action-local consent before a bulk cloud caption refresh", async () => {
@@ -255,7 +255,7 @@ describe("DocumentsTab media actions", () => {
       expect.stringMatching(/stored file is already gone/i),
     );
 
-    expect(await screen.findByText(/No uploads yet/i)).toBeInTheDocument();
+    expect(await screen.findByText(/No files yet/i)).toBeInTheDocument();
   });
 
   it("treats an explicitly empty backend folder as authoritative", async () => {

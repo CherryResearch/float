@@ -7,12 +7,23 @@ import {
   recurrenceSummary,
 } from "../backgroundJobPolicy";
 import {
+  addZonedCalendarMonths,
   dateToZonedInput,
   defaultSeriesEndInput,
   zonedInputToDate,
 } from "../zonedDateTime";
 
 describe("background job policy", () => {
+  it.each([
+    ["2025-01-31T22:45", 1, "2025-02-28T22:45"],
+    ["2024-03-31T22:45", -1, "2024-02-29T22:45"],
+    ["2025-12-10T22:45", 1, "2026-01-10T22:45"],
+  ])("moves the task month shortcut from %s by %i month(s)", (start, months, expected) => {
+    const zone = "America/Vancouver";
+    const next = addZonedCalendarMonths(zonedInputToDate(start, zone), months, zone);
+    expect(dateToZonedInput(next, zone)).toBe(expected);
+  });
+
   it("keeps schedule, patience, execution, and ownership independent", () => {
     const policy = normalizeBackgroundJobPolicy({
       patience: { stop_condition: "until_useful", max_attempts: 4 },

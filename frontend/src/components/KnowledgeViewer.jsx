@@ -11,7 +11,7 @@ import { Line, Rect } from "./Skeleton";
 
 const KnowledgeVisualizationsTab = React.lazy(() => import("./KnowledgeVisualizationsTab"));
 
-const KnowledgeViewer = () => {
+const KnowledgeViewer = ({ onOpenReview, onReturnToReview }) => {
   const [tab, setTab] = useState(() => localStorage.getItem("knowledge-tab") || "memory");
   const tabsRef = useRef(null);
   const [tabsHeight, setTabsHeight] = useState(0);
@@ -122,7 +122,8 @@ const KnowledgeViewer = () => {
       {/* Ensure a consistent canvas height across sub-tabs to prevent layout shift */}
       <div className="knowledge-canvas">
         {tab === "memory" ? (
-          <MemoryTab focusKey={focusMemoryKey} />
+          <MemoryTab focusKey={focusMemoryKey} onOpenReview={onOpenReview}
+            onReturnToReview={params.get("returnTo") === "memory-review" ? onReturnToReview : undefined} />
         ) : tab === "calendar" ? (
           <CalendarTab focusEventId={focusEventId} />
         ) : tab === "threads" ? (

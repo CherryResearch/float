@@ -3,9 +3,11 @@ import json
 import os
 import re
 import threading
-from contextlib import contextmanager
+from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+
+from .file_lock import file_lock
 
 # Determine stable project root (same logic as conversation_store).
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -116,34 +118,10 @@ def _lock_path(name: str) -> Path:
     return EVENTS_DIR / f".{_safe_filename(name)}.lock"
 
 
-@contextmanager
-def _event_lock(name: str) -> Iterator[None]:
+def _event_lock(name: str) -> AbstractContextManager[None]:
     """Hold a small cross-process lock for one event read-modify-write cycle."""
 
-    lock_path = _lock_path(name)
-    with lock_path.open("a+b") as lock_file:
-        lock_file.seek(0, os.SEEK_END)
-        if lock_file.tell() == 0:
-            lock_file.write(b"\0")
-            lock_file.flush()
-        lock_file.seek(0)
-        if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                lock_file.seek(0)
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-        else:  # pragma: no cover - exercised by Linux CI
-            import fcntl
-
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    return file_lock(_lock_path(name))
 
 
 def _load_path(fp: Path) -> Dict[str, Any]:

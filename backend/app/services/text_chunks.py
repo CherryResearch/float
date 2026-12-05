@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from itertools import islice
 from typing import List
 
 SENTENCE_RE = re.compile(r"(?<=[.!?]) +")
@@ -11,21 +12,20 @@ def split_into_nuggets(text: str, max_tokens: int = 128) -> List[str]:
     cleaned = str(text or "").strip()
     if not cleaned:
         return []
-    sentences = SENTENCE_RE.split(cleaned)
+    limit = max(1, max_tokens)
     nuggets: List[str] = []
     current: List[str] = []
     tokens = 0
-    for sent in sentences:
-        sent_clean = str(sent or "").strip()
-        if not sent_clean:
-            continue
-        sent_tokens = len(sent_clean.split())
-        if tokens + sent_tokens > max_tokens and current:
-            nuggets.append(" ".join(current))
-            current = []
-            tokens = 0
-        current.append(sent_clean)
-        tokens += sent_tokens
+    for sentence in SENTENCE_RE.split(cleaned):
+        words = re.finditer(r"\S+", sentence)
+        while group := list(islice(words, limit)):
+            if current and tokens + len(group) > limit:
+                nuggets.append(" ".join(current))
+                current = []
+                tokens = 0
+            # Slice the source so newlines and indentation within a passage survive.
+            current.append(sentence[group[0].start() : group[-1].end()])
+            tokens += len(group)
     if current:
         nuggets.append(" ".join(current))
     return nuggets

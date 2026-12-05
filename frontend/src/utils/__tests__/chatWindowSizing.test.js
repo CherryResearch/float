@@ -4,10 +4,17 @@ import {
   canResizeChatWindow,
   clampChatWindowWidth,
   getChatWindowWidthBounds,
+  getSidebarWidthBounds,
   parseStoredChatWindowWidth,
 } from "../chatWindowSizing";
 
 describe("chatWindowSizing", () => {
+  it("preserves narrow History and bounds both sidebars to the viewport", () => {
+    expect(getSidebarWidthBounds("left", 1920)).toEqual({ minWidth: 180, maxWidth: 760 });
+    expect(getSidebarWidthBounds("right", 1920)).toEqual({ minWidth: 220, maxWidth: 760 });
+    expect(getSidebarWidthBounds("left", 390).maxWidth).toBe(294);
+  });
+
   it("derives sane resize bounds from the viewport width", () => {
     expect(getChatWindowWidthBounds(1920)).toEqual({
       minWidth: 760,

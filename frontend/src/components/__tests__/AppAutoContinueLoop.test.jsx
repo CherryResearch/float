@@ -28,7 +28,6 @@ vi.mock("/src/components/Chat.jsx", () => ({ default: () => null }));
 vi.mock("/src/components/HistorySidebar.jsx", () => ({ default: () => null }));
 vi.mock("/src/components/AgentConsole.jsx", () => ({ default: () => null }));
 vi.mock("/src/components/Settings.jsx", () => ({ default: () => null }));
-vi.mock("/src/components/Visualization.jsx", () => ({ default: () => null }));
 vi.mock("/src/components/KnowledgeViewer.jsx", () => ({ default: () => null }));
 vi.mock("/src/components/DevPanel.jsx", () => ({ default: () => null }));
 vi.mock("/src/components/TopBar.jsx", () => ({ default: () => null }));
@@ -88,6 +87,7 @@ describe("Full Auto tool loop", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     globalThis.WebSocket = OriginalWebSocket;
   });
 
@@ -224,6 +224,103 @@ describe("Full Auto tool loop", () => {
     );
   });
 
+  test.each(["final response", "legacy final response", "older subset response"])("stops queued continuation after the %s for nine of eleven tools", async (scenario) => {
+    const pending = deferred();
+    axiosMocks.get.mockResolvedValue({ data: { agents: [] } });
+    axiosMocks.post.mockImplementation((url) => url === "/api/chat/continue"
+      ? pending.promise : Promise.resolve({ data: {} }));
+    const { default: App } = await import("../App");
+    const { GlobalContext } = await import("../../main");
+    let current;
+    let update;
+    function Harness() {
+      const [state, setState] = React.useState({ ...mockState, conversation: [{
+        ...mockState.conversation[0], metadata: { status: "pending", tool_continuation_attempt: 10 },
+      }] });
+      current = state;
+      update = setState;
+      return <GlobalContext.Provider value={{ state, setState }}><App /></GlobalContext.Provider>;
+    }
+    render(<Harness />);
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
+    const ws = wsInstances.at(-1);
+    const tools = Array.from({ length: 11 }, (_, index) => ({
+      type: "tool", id: `race-tool-${index}`, name: "recall", args: { query: `note ${index}` },
+      session_id: "sess-1", message_id: "msg-1", server_auto_decide: true,
+    }));
+    const emitBatch = (batch) => {
+      batch.forEach((tool) => ws.emit({ ...tool, status: "proposed" }));
+      batch.forEach((tool) => ws.emit({ ...tool, status: "invoked", result: { ok: true, data: tool.id } }));
+    };
+    await act(async () => emitBatch(tools.slice(0, 9)));
+    const requests = () => axiosMocks.post.mock.calls.filter(([url]) => url === "/api/chat/continue");
+    await waitFor(() => expect(requests()).toHaveLength(1));
+    expect(requests()[0][1].tools.map((tool) => tool.id)).toEqual(tools.slice(0, 9).map((tool) => tool.id));
+    await act(async () => emitBatch(tools.slice(9)));
+    expect(current.conversation[0].tools).toHaveLength(11);
+    const finalMetadata = {
+      status: "complete", tool_continuation_attempt: 12, tool_continued: true,
+      ...(scenario === "legacy final response" ? {} : { tool_continuation_final_answer: true }),
+      tool_continue_request_ids: tools.map((tool) => tool.id), tool_response_pending: false,
+    };
+    if (scenario === "older subset response") {
+      act(() => update((previous) => ({ ...previous,
+        conversation: [{ ...previous.conversation[0], text: "Final answer from all eleven results.", metadata: finalMetadata }],
+        history: [{ role: "ai", text: "Final answer from all eleven results." }],
+      })));
+    }
+    await act(async () => pending.resolve({ data: {
+      message: scenario !== "older subset response" ? "Final answer from all eleven results." : "Obsolete round limit warning.",
+      metadata: scenario !== "older subset response" ? finalMetadata : {
+        status: "partial", tool_continuation_attempt: 11,
+        continuation_stop_reason: "tool_continuation_round_limit",
+        tool_continue_request_ids: tools.slice(0, 9).map((tool) => tool.id),
+      },
+    } }));
+    expect(current.conversation[0].text).toContain("Final answer from all eleven results.");
+    expect(current.conversation[0].text).not.toContain("Obsolete");
+    expect(current.conversation[0].metadata).toMatchObject(finalMetadata);
+    expect(current.conversation[0].tools).toHaveLength(11);
+    expect(current.history.at(-1).text).not.toContain("Obsolete");
+    expect(requests()).toHaveLength(1);
+    await act(async () => emitBatch(tools.slice(9)));
+    expect(requests()).toHaveLength(1);
+  });
+
+  test.each([true, false])("does not resend unknown delivery with pending metadata %s", async (withPendingMetadata) => {
+    vi.useFakeTimers();
+    axiosMocks.get.mockResolvedValue({ data: {} });
+    axiosMocks.post.mockImplementation((url) => url === "/api/chat/continue"
+      ? Promise.reject(new Error("Network Error")) : Promise.resolve({ data: {} }));
+    const { default: App } = await import("../App");
+    const { GlobalContext } = await import("../../main");
+    let current;
+    function Harness() {
+      const [state, setState] = React.useState({ ...mockState, conversation: [{
+        ...mockState.conversation[0], metadata: withPendingMetadata ? { status: "pending", tool_response_pending: true } : {},
+      }] });
+      current = state;
+      return <GlobalContext.Provider value={{ state, setState }}><App /></GlobalContext.Provider>;
+    }
+    render(<Harness />);
+    const ws = wsInstances.at(-1);
+    const tool = { type: "tool", id: "lost-result", name: "recall", args: { query: "note" },
+      session_id: "sess-1", message_id: "msg-1", server_auto_decide: true };
+    await act(async () => {
+      ws.emit({ ...tool, status: "proposed" });
+      ws.emit({ ...tool, status: "invoked", result: { ok: true } });
+      await vi.advanceTimersByTimeAsync(90000);
+    });
+    const requests = () => axiosMocks.post.mock.calls.filter(([url]) => url === "/api/chat/continue");
+    expect(requests()).toHaveLength(1);
+    expect(current.conversation[0].metadata.tool_continuation_delivery_failed).toBe(true);
+    await act(async () => {
+      ws.emit({ ...tool, status: "invoked", result: { ok: true } });
+      await vi.advanceTimersByTimeAsync(90000);
+    });
+    expect(requests()).toHaveLength(1);
+  });
+
   test("tracks server-owned auto decisions without posting a duplicate accept", async () => {
     axiosMocks.get.mockResolvedValue({ data: { agents: [] } });
     axiosMocks.post.mockResolvedValue({
@@ -236,6 +333,16 @@ describe("Full Auto tool loop", () => {
     await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
     const ws = wsInstances[0];
     await act(async () => {
+      ws.emit({
+        type: "tool",
+        id: "private-history",
+        name: "search_memory_history",
+        status: "proposed",
+        session_id: "sess-1",
+        message_id: "private-message",
+        server_auto_decide: false,
+        manual_review_required: true,
+      });
       ws.emit({
         type: "tool",
         id: "tool-server-owned",

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
+import { MEMORY_REVIEW_URL } from "../hooks/useMemoryReviewRoute";
 import axios from "axios";
 import ActionHistoryPanel from "./ActionHistoryPanel";
 import "../styles/Settings.css";
@@ -492,6 +493,7 @@ const WriteHistoryPage = ({
     if (ownership.parent_agent_id) lineage.push(`Parent agent ${ownership.parent_agent_id}`);
     if (lineage.length) return lineage.join(" / ");
     if (run.source === "reflection") return "Manual reflection";
+    if (run.source === "memory") return "Memory workspace";
     return ownership.owner_kind ? String(ownership.owner_kind).replace(/_/g, " ") : "Manual";
   };
 
@@ -511,6 +513,7 @@ const WriteHistoryPage = ({
     const status = String(run?.status || "").trim().toLowerCase();
     return (
       status === "authorization_required" ||
+      (run.source === "memory" && status === "awaiting_review") ||
       runNeedsEffectReview(run, runDetails[String(run?.id || "")])
     );
   });
@@ -523,9 +526,8 @@ const WriteHistoryPage = ({
           <div>
             <h2>Activity</h2>
             <p className="settings-card-copy">
-              Calendar and reflection receipts live in a durable device-local ledger without
-              turning each run into a conversation. They remain available when a Calendar
-              event is deleted; reversible writes stay in their own view.
+              Calendar, reflection, and memory checks share a durable device-local ledger.
+              Open a run to inspect its status and available evidence.
             </p>
           </div>
           <div className="inline-flex work-history-page-actions">
@@ -606,8 +608,8 @@ const WriteHistoryPage = ({
             {!runsLoading && !visibleRuns.length && !runsError ? (
               <p className="status-note">
                 {activeTab === "review"
-                  ? "No work needs authorization or effect confirmation."
-                  : "No Calendar or reflection runs are recorded yet."}
+                  ? "No runs are waiting for your review."
+                  : "No background runs are recorded yet."}
               </p>
             ) : null}
             <div className="activity-run-list">
@@ -721,6 +723,11 @@ const WriteHistoryPage = ({
                       </div>
                     ) : null}
                     <p>{run.summary || emptyRunSummary(run.status)}</p>
+                    {run.source === "memory" && (
+                      <Link to={MEMORY_REVIEW_URL}>
+                        {run.status === "awaiting_review" ? "Review memory suggestions" : "Open memory consolidation"}
+                      </Link>
+                    )}
                     {needsAuthorization ? (
                       <section
                         className="activity-authorization-review"

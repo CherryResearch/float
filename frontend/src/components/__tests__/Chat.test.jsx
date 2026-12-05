@@ -201,7 +201,23 @@ describe("Chat", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("previews conversation compaction with deterministic mode by default", async () => {
+  it.each([
+    ["api", null],
+    ["api", 1050000],
+    ["local", 8192],
+  ])("previews compaction using the active %s window (%s)", async (mode, tokens) => {
+    const getSpy = vi.spyOn(axios, "get");
+    if (mode === "local") {
+      const previousGet = getSpy.getMockImplementation();
+      getSpy.mockImplementation((url, ...args) => {
+        if (url === "/api/llm/provider/status") {
+          return Promise.resolve({
+            data: { runtime: { provider: "lmstudio", model_loaded: true, context_length: tokens } },
+          });
+        }
+        return previousGet?.(url, ...args) ?? Promise.resolve({ data: {} });
+      });
+    }
     const postSpy = vi.spyOn(axios, "post").mockImplementation((url) => {
       if (url === "/api/conversations/compact/preview") {
         return Promise.resolve({
@@ -217,6 +233,11 @@ describe("Chat", () => {
     try {
       renderChat({
         sessionId: "sess-long",
+        backendMode: mode,
+        localModel: "lmstudio",
+        apiModel: "gpt-6.2-sol",
+        apiModelCatalog: [{ id: "gpt-6.2-sol", max_context_length: tokens }],
+        maxContextLength: 2048,
         conversation: [
           { role: "user", text: "Tail message 1" },
           { role: "ai", text: "Tail message 2" },
@@ -236,6 +257,7 @@ describe("Chat", () => {
       await waitFor(() => {
         expect(postSpy).toHaveBeenCalledWith("/api/conversations/compact/preview", {
           conversation_id: "sess-long",
+          ...(tokens ? { context_window_tokens: tokens } : {}),
           keep_last: 3,
           max_summary_chars: 6000,
           summary_mode: "deterministic",
@@ -246,6 +268,7 @@ describe("Chat", () => {
       ).toBeInTheDocument();
       expect(screen.getByText("Preview ready (deterministic).")).toBeInTheDocument();
     } finally {
+      getSpy.mockRestore();
       postSpy.mockRestore();
     }
   });
@@ -1080,6 +1103,8 @@ describe("Chat", () => {
       tool_continue_signature: "old-exact",
       tool_continue_semantic_signature: "old-semantic",
       tool_continue_signature_sha256: "old-secure",
+      tool_continuation_final_answer: true,
+      tool_continue_evidence_request_ids: ["old-result"],
       tool_continuation_rounds: 12,
       continuation_stop_reason: "tool_continuation_round_limit",
       unresolved_tool_loop: true,
@@ -2244,6 +2269,24 @@ describe("Chat", () => {
     expect(getByRole("button", { name: "Take screenshot" })).toHaveTextContent("Take screenshot");
   });
 
+  it("lets the input method confirm text before Enter sends the message", async () => {
+    const post = vi.spyOn(axios, "post").mockResolvedValue({ data: { message: "done" } });
+    try {
+      renderChat({ sessionId: "sess-ime", apiStatus: "online", apiModel: "test-model" });
+      const field = screen.getByRole("textbox", { name: "Message" });
+      fireEvent.change(field, { target: { value: "日本語" } });
+      expect(fireEvent.keyDown(field, { key: "Enter", isComposing: true })).toBe(true);
+      expect(fireEvent.keyDown(field, { key: "Enter", keyCode: 229 })).toBe(true);
+      expect(field).toHaveValue("日本語");
+      expect(post.mock.calls.filter(([url]) => url === "/api/chat")).toHaveLength(0);
+
+      await act(async () => { fireEvent.keyDown(field, { key: "Enter" }); });
+      expect(post.mock.calls.filter(([url]) => url === "/api/chat")).toHaveLength(1);
+    } finally {
+      post.mockRestore();
+    }
+  });
+
   it("shows one composer menu at a time and keeps the draft when hidden", async () => {
     renderChat({ sessionId: "sess-composer-toolbar", apiStatus: "online" });
     fireEvent.change(screen.getByRole("textbox", { name: "Message" }), {
@@ -2297,19 +2340,43 @@ describe("Chat", () => {
     }
   });
 
-  it("keeps a closed composer closed while the pointer explores its opener", async () => {
-    renderChat({ sessionId: "sess-hover-closed-composer", apiStatus: "online" });
-    fireEvent.click(screen.getByRole("button", { name: /hide composer/i }));
-    const openButton = await screen.findByRole("button", { name: /open chat input/i });
+  it("hides and reopens the composer on a sustained hover, keeping the draft", () => {
+    renderChat({ sessionId: "sess-hover-composer", apiStatus: "online" });
+    const draft = "Hold on to this draft.";
+    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: draft } });
+    const closeButton = screen.getByRole("button", { name: "Hide composer" });
     vi.useFakeTimers();
 
-    fireEvent.mouseEnter(openButton);
-    act(() => {
-      vi.advanceTimersByTime(1000);
+    // JSDOM has no native PointerEvent constructor.
+    const hover = (button, pointerType = "mouse") => {
+      const event = new MouseEvent("pointerover", { bubbles: true });
+      fireEvent(button, Object.assign(event, { pointerType }));
+    };
+    const dwell = (ms) => act(() => {
+      vi.advanceTimersByTime(ms);
     });
 
+    hover(closeButton);
+    dwell(400);
+    fireEvent.pointerLeave(closeButton);
+    dwell(600);
+    expect(closeButton).toBeInTheDocument();
+    hover(closeButton);
+    dwell(600);
+    expect(screen.queryByRole("textbox", { name: "Message" })).not.toBeInTheDocument();
+
+    const openButton = screen.getByRole("button", { name: "Open chat input" });
+    hover(openButton, "touch");
+    dwell(600);
     expect(openButton).toBeInTheDocument();
-    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    hover(openButton);
+    dwell(400);
+    fireEvent.pointerLeave(openButton);
+    dwell(600);
+    expect(openButton).toBeInTheDocument();
+    hover(openButton);
+    dwell(600);
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(draft);
   });
 
   it("portals the attachment menu above the composer and restores focus on dismiss", async () => {
@@ -3732,6 +3799,7 @@ describe("Chat", () => {
               }),
             ],
           }),
+          expect.objectContaining({ signal: expect.any(AbortSignal) }),
         );
       });
     } finally {
@@ -3785,6 +3853,7 @@ describe("Chat", () => {
             message_id: "terminal-1",
             tools: [expect.objectContaining({ name: "remember", status: "invoked" })],
           }),
+          expect.objectContaining({ signal: expect.any(AbortSignal) }),
         );
       });
     } finally {

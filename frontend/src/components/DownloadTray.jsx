@@ -1,22 +1,27 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import axios from "axios";
 import "../styles/ProgressBar.css";
 
 const STORAGE_KEY = "modelDownloadJobs";
+const EXPANDED_KEY = "downloadTrayExpanded";
 const CHANNEL = "model-download";
 const RECENT_MS = 12_000;
 
 const loadJobs = () => {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? JSON.parse(raw) : [];
+    const jobs = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(jobs)) return [];
+    // Earlier retries could leave the same job in storage twice, newest first.
+    const seen = new Set();
+    return jobs.filter((job) => {
+      if (!job?.id || seen.has(job.id)) return false;
+      seen.add(job.id);
+      return true;
+    });
   } catch {
     return [];
   }
-};
-
-const saveJobs = (jobs) => {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(jobs));
 };
 
 const humanBytes = (bytes, total) => {
@@ -42,9 +47,9 @@ const detectComposerSurface = () => {
 };
 
 const DownloadTray = () => {
-  const [jobs, setJobs] = useState(loadJobs());
+  const [jobs, setJobs] = useState(loadJobs);
   const [expanded, setExpanded] = useState(
-    localStorage.getItem("downloadTrayExpanded") === "true",
+    () => localStorage.getItem(EXPANDED_KEY) === "true",
   );
   const [recentVisible, setRecentVisible] = useState(false);
   const [composerSurface, setComposerSurface] = useState(detectComposerSurface);
@@ -56,28 +61,46 @@ const DownloadTray = () => {
   const recentTimerRef = useRef(null);
   const didInitRef = useRef(false);
 
+  const updateJobs = useCallback((change) => {
+    // Settings and other trays save before broadcasting. Include jobs added
+    // while a poll or a button request was in flight.
+    const current = loadJobs();
+    const next = change(current);
+    const snapshot = JSON.stringify(next);
+    if (snapshot === JSON.stringify(current)) return;
+    localStorage.setItem(STORAGE_KEY, snapshot);
+    setJobs(next);
+    bcRef.current?.postMessage({ type: "jobs:update", payload: next });
+  }, []);
+
+  const updateExpanded = (next) => {
+    setExpanded(next);
+    if (localStorage.getItem(EXPANDED_KEY) === String(next)) return;
+    localStorage.setItem(EXPANDED_KEY, String(next));
+    bcRef.current?.postMessage({ type: "tray:toggle", payload: next });
+  };
+
   useEffect(() => {
     if (typeof BroadcastChannel !== "function") {
       return undefined;
     }
     const bc = new BroadcastChannel(CHANNEL);
     bc.onmessage = (e) => {
-      const { type, payload } = e.data || {};
-      if (type === "jobs:update") setJobs(payload || []);
-      if (type === "tray:toggle") setExpanded(!!payload);
+      const { type } = e.data || {};
+      // An older notification can arrive after a newer snapshot was saved.
+      if (type === "jobs:update") setJobs(loadJobs());
+      if (type === "tray:toggle") {
+        setExpanded(localStorage.getItem(EXPANDED_KEY) === "true");
+      }
     };
     bcRef.current = bc;
-    return () => bc.close();
+    return () => {
+      bcRef.current = null;
+      bc.close();
+    };
   }, []);
 
   useEffect(() => {
-    saveJobs(jobs);
-    bcRef.current?.postMessage({ type: "jobs:update", payload: jobs });
-  }, [jobs]);
-
-  useEffect(() => {
-    localStorage.setItem("downloadTrayExpanded", String(expanded));
-    bcRef.current?.postMessage({ type: "tray:toggle", payload: expanded });
     if (expanded) lastExpandedAtRef.current = Date.now();
   }, [expanded]);
 
@@ -103,21 +126,23 @@ const DownloadTray = () => {
             const downloaded = r.data?.downloaded ?? data.downloaded ?? job.downloaded ?? 0;
             const total = r.data?.total ?? data.total ?? job.total ?? 0;
             const percent = r.data?.percent ?? data.percent ?? job.percent ?? 0;
-            setJobs((prev) =>
+            updateJobs((prev) =>
               prev.map((j) => {
-                if (j.id !== id) return j;
+                if (j.id !== id || j.status !== job.status) return j;
                 if (data?.status === "unknown") {
                   return {
                     ...j,
                     ...data,
                     status: "unknown",
+                    controlError: undefined,
                     error: data.error || j.error || "Job not found",
                     downloaded: j.downloaded ?? downloaded,
                     total: j.total ?? total,
                     percent: j.percent ?? percent,
                   };
                 }
-                return { ...j, ...data, downloaded, total, percent };
+                const controlError = data.status && data.status !== j.status ? undefined : j.controlError;
+                return { ...j, ...data, downloaded, total, percent, controlError };
               }),
             );
           } catch {
@@ -134,7 +159,7 @@ const DownloadTray = () => {
       Object.values(pollersRef.current).forEach((t) => clearInterval(t));
       pollersRef.current = {};
     };
-  }, [jobs]);
+  }, [jobs, updateJobs]);
 
   useEffect(() => {
     const anyActive = jobs.some((j) => ["running", "paused"].includes(j.status));
@@ -212,10 +237,11 @@ const DownloadTray = () => {
     const downloaded = r.data?.downloaded ?? 0;
     const total = r.data?.total ?? nextJob.total ?? 0;
     const percent = r.data?.percent ?? 0;
-    setJobs((prev) => {
-      const filtered = prev.filter((j) => j.id !== job.id);
+    updateJobs((prev) => {
+      const filtered = prev.filter((j) => j.id !== job.id && j.id !== nextJob.id);
       const entry = {
         ...job,
+        controlError: undefined,
         ...nextJob,
         id: nextJob.id,
         status: nextJob.status || "running",
@@ -225,6 +251,18 @@ const DownloadTray = () => {
       };
       return [entry, ...filtered];
     });
+  };
+
+  const showControlError = (id, err, fallback, missing = err?.response?.status === 404) => {
+    const message = err?.response?.data?.detail || err?.message || fallback;
+    updateJobs((prev) => prev.map((job) => {
+      if (job.id !== id) return job;
+      if (missing) {
+        return { ...job, status: "unknown", error: message, controlError: undefined };
+      }
+      // The next progress poll replaces the server's job error independently.
+      return { ...job, controlError: message };
+    }));
   };
 
   const shouldRender = expanded || anyActive || recentVisible;
@@ -241,7 +279,7 @@ const DownloadTray = () => {
     if (!expanded) return;
     const sinceOpen = Date.now() - lastExpandedAtRef.current;
     const grace = Math.max(0, OPEN_GRACE_MS - sinceOpen);
-    hoverTimerRef.current = setTimeout(() => setExpanded(false), CLOSE_DELAY_MS + grace);
+    hoverTimerRef.current = setTimeout(() => updateExpanded(false), CLOSE_DELAY_MS + grace);
   };
 
   const collapsedSummary = activeJobs[0] || errorJobs[0] || null;
@@ -263,7 +301,7 @@ const DownloadTray = () => {
             type="button"
             className="download-tray-peek"
             title="Show downloads"
-            onClick={() => setExpanded(true)}
+            onClick={() => updateExpanded(true)}
           >
             <span className="download-tray-peek-icon">{"\u2B07"}</span>
             {collapsedSummary ? (
@@ -291,10 +329,10 @@ const DownloadTray = () => {
                 type="button"
                 className="download-tray-toggle"
                 title="Hide"
-                onClick={() => setExpanded(false)}
+                onClick={() => updateExpanded(false)}
                 onMouseEnter={() => {
                   cancelHoverTimer();
-                  hoverTimerRef.current = setTimeout(() => setExpanded(false), CLOSE_DELAY_MS);
+                  hoverTimerRef.current = setTimeout(() => updateExpanded(false), CLOSE_DELAY_MS);
                 }}
                 onMouseLeave={cancelHoverTimer}
               >
@@ -308,7 +346,7 @@ const DownloadTray = () => {
                     className="dl-btn"
                     title="Clear completed"
                     onClick={() =>
-                      setJobs((prev) =>
+                      updateJobs((prev) =>
                         prev.filter((j) => !["completed", "canceled", "error"].includes(j.status)),
                       )
                     }
@@ -321,7 +359,7 @@ const DownloadTray = () => {
                   className="download-tray-close"
                   title="Close"
                   onClick={() => {
-                    setExpanded(false);
+                    updateExpanded(false);
                     setRecentVisible(false);
                   }}
                   aria-label="Close downloads"
@@ -355,27 +393,13 @@ const DownloadTray = () => {
                             onClick={async () => {
                               try {
                                 await axios.post(`/api/models/jobs/${job.id}/pause`);
-                                setJobs((prev) =>
+                                updateJobs((prev) =>
                                   prev.map((j) =>
-                                    j.id === job.id ? { ...j, status: "paused" } : j,
+                                    j.id === job.id ? { ...j, status: "paused", controlError: undefined } : j,
                                   ),
                                 );
                               } catch (e) {
-                                const status = e?.response?.status;
-                                setJobs((prev) =>
-                                  prev.map((j) =>
-                                    j.id === job.id
-                                      ? {
-                                          ...j,
-                                          status: status === 404 ? "unknown" : j.status,
-                                          error:
-                                            e?.response?.data?.detail ||
-                                            e?.message ||
-                                            "Pause failed",
-                                        }
-                                      : j,
-                                  ),
-                                );
+                                showControlError(job.id, e, "Pause failed");
                               }
                             }}
                           >
@@ -399,35 +423,23 @@ const DownloadTray = () => {
                                   return;
                                 }
                                 await axios.post(`/api/models/jobs/${job.id}/resume`);
-                                setJobs((prev) =>
+                                updateJobs((prev) =>
                                   prev.map((j) =>
-                                    j.id === job.id ? { ...j, status: "running" } : j,
+                                    j.id === job.id ? { ...j, status: "running", controlError: undefined } : j,
                                   ),
                                 );
                               } catch (e) {
                                 const status = e?.response?.status;
-                                if (status === 404) {
+                                if (status === 404 && job.status !== "unknown") {
                                   try {
                                     await restartJob(job);
                                     return;
                                   } catch (restartErr) {
-                                    void restartErr;
+                                    showControlError(job.id, restartErr, "Restart failed", true);
+                                    return;
                                   }
                                 }
-                                setJobs((prev) =>
-                                  prev.map((j) =>
-                                    j.id === job.id
-                                      ? {
-                                          ...j,
-                                          status: status === 404 ? "unknown" : j.status,
-                                          error:
-                                            e?.response?.data?.detail ||
-                                            e?.message ||
-                                            "Resume failed",
-                                        }
-                                      : j,
-                                  ),
-                                );
+                                showControlError(job.id, e, job.status === "unknown" ? "Restart failed" : "Resume failed");
                               }
                             }}
                           >
@@ -441,34 +453,22 @@ const DownloadTray = () => {
                           onClick={async () => {
                             try {
                               if (job.status === "unknown") {
-                                setJobs((prev) => prev.filter((j) => j.id !== job.id));
+                                updateJobs((prev) => prev.filter((j) => j.id !== job.id));
                                 return;
                               }
                               await axios.post(`/api/models/jobs/${job.id}/cancel`);
-                              setJobs((prev) =>
+                              updateJobs((prev) =>
                                 prev.map((j) =>
-                                  j.id === job.id ? { ...j, status: "canceled" } : j,
+                                  j.id === job.id ? { ...j, status: "canceled", controlError: undefined } : j,
                                 ),
                               );
                             } catch (e) {
                               const status = e?.response?.status;
                               if (status === 404) {
-                                setJobs((prev) => prev.filter((j) => j.id !== job.id));
+                                updateJobs((prev) => prev.filter((j) => j.id !== job.id));
                                 return;
                               }
-                              setJobs((prev) =>
-                                prev.map((j) =>
-                                  j.id === job.id
-                                    ? {
-                                        ...j,
-                                        error:
-                                          e?.response?.data?.detail ||
-                                          e?.message ||
-                                          "Cancel failed",
-                                      }
-                                    : j,
-                                ),
-                              );
+                              showControlError(job.id, e, "Cancel failed");
                             }
                           }}
                         >
@@ -489,6 +489,11 @@ const DownloadTray = () => {
                     {pct}% {"\u2014"} {humanBytes(job.downloaded || 0, job.total || 0)}
                   </div>
 
+                  {job.controlError && (
+                    <div role="alert" className="status-note warn" style={{ marginTop: 6 }}>
+                      {String(job.controlError)}
+                    </div>
+                  )}
                   {job.status === "error" && job.error ? (
                     <div className="status-note warn" style={{ marginTop: 6 }}>
                       {String(job.error)}

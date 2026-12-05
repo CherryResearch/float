@@ -89,6 +89,8 @@ def _value_matches_json_type(value: Any, expected: str) -> bool:
         return isinstance(value, list)
     if expected == "object":
         return isinstance(value, dict) and not isinstance(value, list)
+    if expected == "null":
+        return value is None
     return False
 
 
@@ -107,7 +109,123 @@ def _schema_for_tool(tool_name: str) -> Optional[dict]:
     return None
 
 
+def normalize_memory_reference(tool_name: str, args: Dict[str, Any]) -> None:
+    """Keep directed lookups exact, including a source_ref pasted from a prior hit."""
+    reference = args.get("source_ref")
+    query = args.get("query")
+    if (
+        tool_name == "recall"
+        and isinstance(query, str)
+        and query.startswith("memory_key:")
+    ):
+        if reference is not None or set(args).intersection(
+            {"key", "search", "text", "content", "version_id", "proposal_id"}
+        ):
+            raise ValueError("Supply one exact memory reference.")
+        args.pop("query")
+        args["source_ref"] = {"key": query.removeprefix("memory_key:")}
+    document_query = isinstance(query, str) and query.startswith("knowledge_id:")
+    document_ref = isinstance(reference, dict) and "knowledge_id" in reference
+    if tool_name == "recall" and (document_ref or document_query):
+        if document_ref and (set(reference) != {"knowledge_id"} or "query" in args):
+            raise ValueError("Supply one exact knowledge document reference.")
+        if document_query and "source_ref" in args:
+            raise ValueError("Supply one exact knowledge document reference.")
+        if args.get("mode") not in (None, "exact") or set(args).intersection(
+            {
+                "key",
+                "search",
+                "text",
+                "content",
+                "id",
+                "doc_id",
+                "document_id",
+                "version_id",
+                "proposal_id",
+            }
+        ):
+            raise ValueError("A document reference can only open its exact record.")
+        identifier = (
+            reference["knowledge_id"]
+            if document_ref
+            else query.removeprefix("knowledge_id:")
+        )
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError(
+                "The exact knowledge document ID must be a nonempty string."
+            )
+        args.pop("query", None)
+        args["source_ref"] = {"knowledge_id": identifier}
+        args["mode"] = "exact"
+        return
+    if "source_ref" in args:
+        ref = args.pop("source_ref")
+        if (
+            not isinstance(ref, dict)
+            or not isinstance(ref.get("key"), str)
+            or not ref["key"].strip()
+            or set(ref) - {"key", "version_id", "proposal_id"}
+        ):
+            raise ValueError("Use a returned memory source_ref with its exact key.")
+        for field, value in ref.items():
+            if field in args and (
+                type(args[field]) is not type(value) or args[field] != value
+            ):
+                raise ValueError(f"Conflicting source_ref and {field} arguments.")
+            args[field] = value
+        if tool_name == "recall" and set(ref) == {"key"}:
+            if args.get("mode") not in (None, "exact"):
+                raise ValueError("Use exact mode when reopening a memory source_ref.")
+            args["mode"] = "exact"
+    if "key" in args and not isinstance(args["key"], str):
+        raise ValueError("A memory key must be a string.")
+    if tool_name == "search_memory_history" and set(args) - {
+        "query",
+        "key",
+        "version_id",
+        "proposal_id",
+        "cursor",
+    }:
+        raise ValueError(
+            "Use a returned source_ref or a literal query to search memory history."
+        )
+    if tool_name == "search_memory_history":
+        for field in ("query", "cursor"):
+            if field in args and not isinstance(args[field], str):
+                raise ValueError(f"History {field} must be a string.")
+    if tool_name == "recall" and set(args).intersection(
+        {"id", "document_id", "doc_id", "knowledge_id"}
+    ):
+        raise ValueError(
+            "For a memory use its source_ref. A knowledge document ID identifies a separate record."
+        )
+    ids = {"version_id", "proposal_id"}.intersection(args)
+    if not ids:
+        return
+    if tool_name == "recall":
+        raise ValueError("Use search_memory_history for a version or proposal ID.")
+    if len(ids) != 1 or not (args.get("key") or "").strip():
+        raise ValueError("An exact history lookup needs its source key and one ID.")
+    if "version_id" in args:
+        ident = args["version_id"]
+        # Identifiers must never pass through numeric limit clamping or float rounding.
+        if (
+            isinstance(ident, str)
+            and ident.isascii()
+            and ident.isdecimal()
+            and len(ident) <= 19
+        ):
+            ident = int(ident)
+        if type(ident) is not int or not 1 <= ident <= 2**63 - 1:
+            raise ValueError("Use the positive integer version_id returned by history.")
+        args["version_id"] = ident
+    elif not isinstance(args["proposal_id"], str) or not args["proposal_id"].strip():
+        raise ValueError("Use the proposal_id string returned by history.")
+
+
 def _apply_aliases(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    if tool_name in {"recall", "search_memory_history"}:
+        normalize_memory_reference(tool_name, args)
     if tool_name == "search_web":
         alias_map = {
             "topn": "max_results",
@@ -164,8 +282,22 @@ def _apply_aliases(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         args.pop("graph_nodes", None)
         args.pop("graph_claims", None)
     elif tool_name == "recall":
+        if "query" in args and not set(args).intersection(
+            {"key", "search", "text", "content"}
+        ):
+            if not isinstance(args["query"], str):
+                raise ValueError("A recall search must be text or an exact source_ref.")
+            return args
         if "key" not in args or not str(args.get("key") or "").strip():
             for alias in ("query", "search", "text", "content"):
+                if (
+                    alias in args
+                    and args[alias] is not None
+                    and not isinstance(args[alias], str)
+                ):
+                    raise ValueError(
+                        "A recall search must be text or an exact source_ref."
+                    )
                 if alias in args and str(args.get(alias) or "").strip():
                     args["key"] = args.get(alias)
                     break
@@ -256,11 +388,28 @@ def normalize_tool_args(tool_name: str, raw_args: Any) -> Dict[str, Any]:
 
     # Fill defaults so signatures match tool-side canonicalization.
     skip_defaults = _SKIP_IMPLICIT_DEFAULTS.get(normalized_tool_name, set())
+    if normalized_tool_name == "recall":
+        if "source_ref" in base or "query" in base:
+            skip_defaults = skip_defaults | {"key"}
+        if "query" in base:
+            # The advertised question can describe an image. Preserve an explicit opt-out.
+            skip_defaults = skip_defaults | {"include_images"}
     for key, prop_schema in properties.items():
-        if key in base:
-            continue
         if key in skip_defaults:
             continue
+        if key in base:
+            expected = (
+                prop_schema.get("type") if isinstance(prop_schema, dict) else None
+            )
+            nonnullable = bool(expected) and (
+                expected != "null"
+                if isinstance(expected, str)
+                else isinstance(expected, list) and "null" not in expected
+            )
+            if base[key] is not None or key in required_keys or not nonnullable:
+                continue
+            # Providers may fill unused optional fields with null. Sign the same
+            # default values that the tool will use, without changing required nulls.
         if isinstance(prop_schema, dict) and "default" in prop_schema:
             base[key] = prop_schema.get("default")
 
@@ -282,6 +431,7 @@ def normalize_tool_args(tool_name: str, raw_args: Any) -> Dict[str, Any]:
     for key, prop_schema in properties.items():
         if key not in base or not isinstance(prop_schema, dict):
             continue
+        value = base.get(key)
         expected = prop_schema.get("type")
         if isinstance(expected, list):
             expected_types = [str(item) for item in expected if item]
@@ -293,7 +443,6 @@ def normalize_tool_args(tool_name: str, raw_args: Any) -> Dict[str, Any]:
             expected = expected_types[0] if expected_types else None
         if not expected:
             continue
-        value = base.get(key)
         if value is None:
             continue
         if expected == "integer":

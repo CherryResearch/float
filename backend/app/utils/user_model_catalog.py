@@ -28,8 +28,8 @@ def _sanitize_alias(value: Optional[str]) -> str:
     return clean
 
 
-def normalize_user_model_alias(value: Optional[str]) -> str:
-    return _sanitize_alias(value)
+def normalize_user_model_alias(value: Optional[str], repo_id: str = "") -> str:
+    return _sanitize_alias(value) or _sanitize_alias(repo_id.rsplit("/", 1)[-1])
 
 
 def normalize_hf_repo_id(value: str) -> str:
@@ -72,9 +72,7 @@ def _normalize_entry(raw: Any) -> Optional[Dict[str, Any]]:
         repo_id = normalize_hf_repo_id(str(raw.get("repo_id") or raw.get("url") or ""))
     except ValueError:
         return None
-    alias = _sanitize_alias(raw.get("alias")) or _sanitize_alias(
-        repo_id.rsplit("/", 1)[-1]
-    )
+    alias = normalize_user_model_alias(raw.get("alias"), repo_id)
     if not alias:
         return None
     model_type = normalize_model_type(raw.get("model_type"))
@@ -115,7 +113,7 @@ def upsert_user_hf_model(
     runtime: Optional[str] = None,
 ) -> Dict[str, Any]:
     repo_id = normalize_hf_repo_id(url)
-    alias_value = _sanitize_alias(alias) or _sanitize_alias(repo_id.rsplit("/", 1)[-1])
+    alias_value = normalize_user_model_alias(alias, repo_id)
     if not alias_value:
         raise ValueError("alias is required")
     runtime_value = str(runtime or "").strip().lower()

@@ -187,7 +187,17 @@ def test_reflection_commit_survives_work_ledger_failure(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "failure", ["empty", "exception", "error_payload", "skill_echo"]
+    "failure",
+    [
+        "empty",
+        "exception",
+        "error_payload",
+        "metadata_error",
+        "metadata_status",
+        "metadata_empty",
+        "missing_api_key",
+        "skill_echo",
+    ],
 )
 def test_reflection_failure_retains_error_receipt_without_fabricated_work(
     tmp_path, monkeypatch, failure
@@ -205,6 +215,29 @@ def test_reflection_failure_retains_error_receipt_without_fabricated_work(
             raise RuntimeError("private provider response must not enter Activity")
         if failure == "error_payload":
             return {"error": "provider unavailable", "text": "request failed"}
+        if failure == "metadata_error":
+            return {
+                "text": "The model provider request failed before returning a response.",
+                "metadata": {
+                    "error": "private provider response",
+                    "category": "timeout",
+                },
+            }
+        if failure == "metadata_status":
+            return {"text": "Request failed.", "metadata": {"status": "error"}}
+        if failure == "metadata_empty":
+            return {
+                "text": "The model returned reasoning but no final answer.",
+                "metadata": {"empty_response": True, "category": "empty_response"},
+            }
+        if failure == "missing_api_key":
+            return {
+                "text": "No API key is configured for the model provider.",
+                "metadata": {
+                    "warning": "No API key configured",
+                    "category": "api_key_missing",
+                },
+            }
         if failure == "skill_echo":
             return {"text": "You said: Thought task: draft this."}
         return {"text": "   "}
@@ -276,6 +309,83 @@ def test_reflection_evaluator_failure_preserves_real_output_and_labels_fallback(
     assert result["run"]["evaluation"]["method"] == "deterministic"
     assert result["run"]["evaluation"]["fallback_reason"] == "provider_error"
     assert result["task"]["run_count"] == 1
+
+
+def test_reflection_metadata_errors_do_not_count_as_model_evaluations(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(reflection_module, "try_ingest_text", lambda *a, **k: None)
+    monkeypatch.setattr(reflection_module, "get_rag_service", lambda *a, **k: None)
+
+    def generate(prompt, **kwargs):
+        if kwargs.get("response_format") == "json_object":
+            return {
+                "text": '{"utility": 1, "novelty": 1, "usefulness": 1}',
+                "metadata": {"error": "provider failed", "category": "server_error"},
+            }
+        return {"text": "A useful discussion of provider errors and how to recover."}
+
+    service = ReflectionService(
+        {"reflection_store_path": str(tmp_path / "reflections.sqlite3")},
+        llm_generate=generate,
+    )
+    task = service.create_task(question="How should failures be handled?")
+    assert task["initial_judgment"]["method"] == "deterministic"
+    assert task["initial_judgment"]["reason"] == "provider_error"
+    assert task["utility"] == 0.55
+
+    result = service.run_task(task["id"])
+    assert result["status"] == "ran"
+    assert result["run"]["output"].startswith("A useful discussion of provider errors")
+    assert result["run"]["evaluation"]["method"] == "deterministic"
+    assert result["run"]["evaluation"]["fallback_reason"] == "provider_error"
+
+
+@pytest.mark.parametrize("status", ["ran", "error", "not_runnable"])
+def test_reflect_tool_reports_actual_run_outcome(monkeypatch, status):
+    class StubService:
+        def create_task(self, **kwargs):
+            return {"id": "synthetic-task", "status": "open", "run_count": 0}
+
+        def run_task(self, task_id, *, force):
+            return {
+                "status": status,
+                "task": {"id": task_id, "status": "waiting", "run_count": 1},
+                "error": {"category": "provider_error", "message": "Provider failed."}
+                if status == "error"
+                else None,
+                "reason": "cooldown" if status == "not_runnable" else None,
+            }
+
+    monkeypatch.setattr(reflection_tools, "_SERVICE", StubService())
+    args = {"question": "One synthetic question", "run_now": True}
+    result = reflection_tools.reflect(
+        user="tester", signature=generate_signature("tester", "reflect", args), **args
+    )
+
+    assert result["status"] == status
+    assert result["task"] == result["run"]["task"]
+    assert result["task"]["run_count"] == 1
+    if status == "error":
+        assert result["error"]["category"] == "provider_error"
+    elif status == "not_runnable":
+        assert result["reason"] == "cooldown"
+
+
+def test_reflect_creation_does_not_claim_a_pass_has_run(tmp_path, monkeypatch):
+    service = ReflectionService(
+        {"reflection_store_path": str(tmp_path / "reflections.sqlite3")},
+        llm_generate=lambda *a, **k: None,
+    )
+    monkeypatch.setattr(reflection_tools, "_SERVICE", service)
+    args = {"question": "Leave one thought task for later"}
+    result = reflection_tools.reflect(
+        user="tester", signature=generate_signature("tester", "reflect", args), **args
+    )
+    assert result["status"] == "created"
+    assert result["task"]["run_count"] == 0
+    assert "No reflection pass has run" in result["message"]
+    assert service.list_runs(result["task"]["id"]) == []
 
 
 def test_reflection_default_provider_exception_becomes_safe_failed_run(
@@ -662,8 +772,10 @@ def test_scheduler_tick_seeds_safe_memory_candidates(tmp_path, monkeypatch):
     assert tasks[0]["runs"]
 
 
-def test_memory_remember_can_queue_reflection(tmp_path, monkeypatch):
+@pytest.mark.parametrize("run_now", [False, True])
+def test_memory_remember_can_queue_reflection(tmp_path, monkeypatch, run_now):
     monkeypatch.setattr(memory_tools, "_vectorize_memory_entry", lambda *a, **k: None)
+    monkeypatch.setattr(reflection_module, "get_rag_service", lambda *a, **k: None)
 
     class DummyMemoryManager:
         def __init__(self):
@@ -701,20 +813,22 @@ def test_memory_remember_can_queue_reflection(tmp_path, monkeypatch):
         {"reflection_store_path": str(tmp_path / "reflections.sqlite3")},
         llm_generate=lambda *a, **k: None,
     )
-    reflection_tools.set_reflection_service(service)
-    memory_tools.set_manager(DummyMemoryManager())
+    monkeypatch.setattr(reflection_tools, "_SERVICE", service)
+    monkeypatch.setattr(memory_tools, "_MANAGER", DummyMemoryManager())
     args = {
         "key": "idea",
         "value": "Test memory worth a later reflection.",
         "reflect_after_save": True,
         "reflection_prompt": "Find one follow-up angle.",
+        "reflection_run_now": run_now,
     }
     signature = generate_signature("tester", "remember", args)
 
     result = memory_tools.remember(user="tester", signature=signature, **args)
 
-    assert "reflection queued" in result
-    tasks = service.list_tasks(status="open")
+    assert result.startswith("ok;")
+    assert f"reflection {'error' if run_now else 'queued'}" in result
+    tasks = service.list_tasks(status="waiting" if run_now else "open")
     assert len(tasks) == 1
     assert tasks[0]["memory_keys"] == ["idea"]
 

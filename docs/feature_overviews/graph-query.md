@@ -1,8 +1,14 @@
 # Complete graph retrieval
 
-`graph.query` reads retained claims from the existing graph store. It complements
-`recall` semantic/hybrid retrieval with exact relation, role, and time filters.
-It does not use the drawing projection or an embedding service.
+Start with `recall` when you have a question in words. On the owning device it can use a graph name or relationship to find a linked source note. Use `graph.query` when you want the stored claim itself, its participants, or its validity dates.
+
+For example, `{"predicate":"Employment"}` can return a claim with Kai as the person, XYZ as the employer, and `On leave` as the value of the `employment_state` role. Predicates match the saved spelling and case. To explore other claims involving XYZ, use the employer's returned `node_id` in another `graph.query`. To read the cited note, pass `{"source_ref":{"key":"job-leave-sept"}}` to `recall`. This reopens the current wording, which may have changed since the claim was written.
+
+To go from a recalled note to the claims it supports, pass `{"memory_key":"job-leave-sept"}` to `graph.query` on the owner's device with a local model. Use the exact key from the selected recall hit. This current-mode lookup returns visible, active, observed or asserted claims that were bound to the note’s current revision. A corrected note can have no current links until its evidence is checked again. The same query can include a predicate or participant filter.
+
+`graph.query` returns literal values such as `On leave` with each claim. Filtering directly on a literal role value is an open feature. In ordinary recall, the graph matches names and predicates. The source text or its vector index can supply matches for wording such as “on leave.” The [memory guide](memory-knowledge-and-search.md) explains how to save and review these observations.
+
+Saving the September observation gives it its own claim. If the May and September claims both remain active and have open validity dates, a current graph query can return both. The `observed_month` role records what the source says about timing. The dated-memory review decides which source ordinary recall should use for a recognized change.
 
 This tool is local-only. After signature verification, it refuses all external
 or unknown data-policy destinations before reading the store, even when remote
@@ -55,13 +61,13 @@ The reader does not infer relationships between different claim IDs.
 
 `mode="audit"` includes all retained lifecycle and epistemic statuses unless an
 explicit filter narrows them. Use it for rejected alternatives and historical
-validity. It has the same local-only guard and response bounds. No automatic
-RAG or `recall` behavior changes are included.
+validity. It has the same local-only guard and response bounds.
 
 ## Query
 
 - `mode`: `current` (default) or `audit`
 - `node_id`: incident node in any role
+- `memory_key`: exact key from a local owner's recall result, in current mode
 - `predicate`: exact stored relation name
 - `role_nodes`: up to eight role-name/node-ID pairs; every pair must match
 - `epistemic_status`: optional exact status; current eligibility still applies
