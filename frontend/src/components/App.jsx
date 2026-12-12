@@ -54,7 +54,7 @@ import {
   parseStoredChatWindowWidth,
 } from "../utils/chatWindowSizing";
 import { thinkingPayloadForMode } from "../utils/reasoningEffort";
-import { outputTokenPayload } from "../utils/generationLimits";
+import { outputTokenPayload, temperaturePayload } from "../utils/generationLimits";
 
 const MAX_AGENT_EVENTS = 20;
 const EMPTY_GLOBAL_STATE = Object.freeze({});
@@ -841,6 +841,7 @@ const AppContent = () => {
   const localModelRef = useRef(state.localModel);
   const transformerModelRef = useRef(state.transformerModel);
   const thinkingModeRef = useRef(state.thinkingMode);
+  const temperatureRef = useRef(state.temperature);
   const outputTokenModeRef = useRef(state.outputTokenMode);
   const customOutputTokensRef = useRef(state.customOutputTokens);
   const unloadLocalRef = useRef(false);
@@ -916,6 +917,10 @@ const AppContent = () => {
   useEffect(() => {
     thinkingModeRef.current = state.thinkingMode;
   }, [state.thinkingMode]);
+
+  useEffect(() => {
+    temperatureRef.current = state.temperature;
+  }, [state.temperature]);
 
   useEffect(() => {
     outputTokenModeRef.current = state.outputTokenMode;
@@ -1670,6 +1675,7 @@ const AppContent = () => {
                 tools: toolPayload,
                 ...thinkingPayload,
                 ...outputTokensPayload,
+                ...(mode === "server" ? temperaturePayload(temperatureRef.current) : {}),
               }, currentMessage?.metadata)
                 .then((data) => {
                   showPrivateAnswer(data?.private_memory_answer);

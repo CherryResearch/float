@@ -2,7 +2,7 @@
 
 Start with `recall` when you have a question in words. On the owning device it can use a graph name or relationship to find a linked source note. Use `graph.query` when you want the stored claim itself, its participants, or its validity dates.
 
-For example, `{"predicate":"Employment"}` can return a claim with Kai as the person, XYZ as the employer, and `On leave` as the value of the `employment_state` role. Predicates match the saved spelling and case. To explore other claims involving XYZ, use the employer's returned `node_id` in another `graph.query`. To read the cited note, pass `{"source_ref":{"key":"job-leave-sept"}}` to `recall`. This reopens the current wording, which may have changed since the claim was written.
+For example, `{"predicate":"Employment"}` can return a claim with Kai as the person, XYZ as the employer, and `On leave` as the value of the `employment_state` role. Predicates match the saved spelling and case. To explore other claims involving XYZ, use the employer's returned `node_id` in another `graph.query`. To read the cited note, pass `{"query":"memory_key:job-leave-sept"}` to `recall`. This reopens the current wording, which may have changed since the claim was written.
 
 To go from a recalled note to the claims it supports, pass `{"memory_key":"job-leave-sept"}` to `graph.query` on the owner's device with a local model. Use the exact key from the selected recall hit. This current-mode lookup returns visible, active, observed or asserted claims that were bound to the note’s current revision. A corrected note can have no current links until its evidence is checked again. The same query can include a predicate or participant filter.
 

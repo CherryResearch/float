@@ -25,6 +25,7 @@ import {
 } from "../utils/modelUtils";
 import { normalizeServerPresets, selectedServerPreset, serverTrustWarning } from "../utils/serverPresets";
 import { providerRuntimeHasChatModel } from "../utils/providerRuntime";
+import { persistRuntimeSettings, runtimeSelectionChange, runtimeModelChange, runtimeEndpointChange } from "../utils/runtimeSelection";
 import { IconAction } from "./ui/UiControls";
 import "../styles/TopBar.css";
 
@@ -44,23 +45,6 @@ const APPROVAL_LEVEL_OPTIONS = Object.freeze([
   { value: "high", label: "High risk only", Icon: GppMaybeOutlined },
   { value: "auto", label: "Full auto", Icon: LockOpenOutlined },
 ]);
-
-const fireAndForget = (request) => {
-  if (request && typeof request.catch === "function") {
-    request.catch(() => {});
-  }
-};
-
-const buildLocalSettingsPayload = (selection) => {
-  const value = typeof selection === "string" ? selection.trim() : "";
-  if (!value) {
-    return {};
-  }
-  if (isLocalRuntimeEntry(value)) {
-    return { local_provider: normalizeModelId(value), transformer_model: "" };
-  }
-  return { transformer_model: value };
-};
 
 const formatRelativeTime = (timestamp) => {
   if (timestamp == null) return null;
@@ -287,8 +271,7 @@ const TopBar = () => {
     setRuntimeSwitchPending(true);
     setRuntimeSwitchError("");
     try {
-      await axios.post("/api/settings", payload);
-      setState((prev) => ({ ...prev, ...(typeof patch === "function" ? patch(prev) : patch), runtimeSelectionTouchedAt: Date.now() }));
+      await persistRuntimeSettings(payload, patch, setState);
       return true;
     } catch {
       setRuntimeSwitchError(errorMessage);
@@ -301,30 +284,11 @@ const TopBar = () => {
 
   const setBackendMode = async (selection) => {
     if (runtimeSwitchRef.current) return;
-    const preset = serverPresets.find((entry) => `server:${entry.id}` === selection);
-    const mode = preset ? "server" : selection;
-    if (!["api", "local", "server"].includes(mode)) return;
-    const endpointChanged = mode === "server" && Boolean(preset) &&
-      (preset.id !== state.serverPresetId || preset.base_url !== state.serverUrl);
-    const payload = { mode };
-    if (mode === "api") {
-      if (state.apiModel) {
-        payload.openai_model = state.apiModel;
-      }
-    } else if (mode === "local") {
-      Object.assign(payload, buildLocalSettingsPayload(configuredLocalSelection));
-      if (!configuredLocalSelection || isLocalRuntimeEntry(configuredLocalSelection)) payload.transformer_model = "";
-    } else if (mode === "server") {
-      payload.server_url = preset?.base_url || state.serverUrl || "";
-      payload.server_preset_id = preset?.id || "";
-      if (endpointChanged || state.backendMode === "local") payload.transformer_model = "";
-    }
-    const switched = await persistRuntimeSelection(payload, {
-        backendMode: mode,
-        ...(mode === "server" ? { serverUrl: payload.server_url, serverPresetId: payload.server_preset_id } : {}),
-        ...(Object.prototype.hasOwnProperty.call(payload, "transformer_model") ? { transformerModel: payload.transformer_model } : {}),
-        ...(endpointChanged ? { serverModelDetails: [], serverInventorySource: "", serverLoadedModel: "" } : {}),
-      }, "Could not confirm the runtime switch. Check the connection and retry.");
+    const change = runtimeSelectionChange(state, selection);
+    if (!change) return;
+    const { payload, patch, endpointChanged } = change;
+    const switched = await persistRuntimeSelection(payload, patch,
+      "Could not confirm the runtime switch. Check the connection and retry.");
     if (switched) {
       setCustomEndpointEditing(selection === "server");
       if (endpointChanged) {
@@ -421,8 +385,8 @@ const TopBar = () => {
           onBlur={(event) => {
             const value = (event.currentTarget.value || "").trim();
             if (value === state.serverUrl && !state.serverPresetId) return;
-            void persistRuntimeSelection({ server_url: value, server_preset_id: "", transformer_model: "" },
-              { serverUrl: value, serverPresetId: "", transformerModel: "", serverModelDetails: [], serverLoadedModel: "", serverInventorySource: "" },
+            const change = runtimeEndpointChange(value);
+            void persistRuntimeSelection(change.payload, change.patch,
               "Could not confirm the endpoint change. Check the connection and retry.");
           }}
           onKeyDown={(event) => {
@@ -569,11 +533,7 @@ const TopBar = () => {
     const value = e.target.value;
     if (runtimeSwitchRef.current) return;
     const mode = state.backendMode;
-    const payload = mode === "api" ? { openai_model: value }
-      : mode === "local" ? buildLocalSettingsPayload(value) : { transformer_model: value };
-    const patch = mode === "api" ? { apiModel: value } : mode === "local"
-      ? { localModel: value, transformerModel: isLocalRuntimeEntry(value) ? "" : value }
-      : { transformerModel: value };
+    const { payload, patch } = runtimeModelChange(mode, value);
     if (mode === "server" && !value) adoptedServerModelRef.current = "";
     await persistRuntimeSelection(payload, patch, "Could not confirm the model change. Check the connection and retry.");
   };

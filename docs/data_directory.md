@@ -40,6 +40,12 @@ data/
 
 Conversation history lives under `data/conversations/` (legacy `conversations/` is auto-migrated on startup when `FLOAT_CONV_DIR` is unset). `blobs/` remains beside the repository root for now so existing tooling keeps working.
 
+## Local chat diagnostics
+
+`logs/chat.log` holds recent chat diagnostics. float keeps one previous file, `logs/chat.log.1`. Each is capped at 8 MiB, for up to 16 MiB of chat log records. New records over 8 KiB are replaced by a short omission marker. Rotation affects diagnostic records only. Saved conversations and other log files have separate storage.
+
+When the latest tool reply is visible in the foreground chat, the browser can report the answer category, character count, tool count and status badge. Recognized count-only wording such as “2 results” has its own category. These records contain no prompt, answer, reasoning, tool arguments or results. Other existing chat log events can include content, so treat both files as private. Repeated identical reports are suppressed, and private or no-store turns are skipped. Opening a saved chat can produce a first-display observation without replaying its tool calls.
+
 ## Usage Notes
 
 - `data/` is already gitignored - never check in user content.

@@ -5,6 +5,10 @@ import { MemoryRouter } from "react-router-dom";
 import "@testing-library/jest-dom";
 import axios from "axios";
 
+// This suite exercises the legacy lane controls in isolation. The real card and
+// popup integration is covered in AgentConsoleRuntime.test.jsx.
+vi.mock("../LocalRuntimeDialog", () => ({ default: ({ fallback }) => fallback }));
+
 vi.mock("../../main", () => {
   const React = require("react");
   return {

@@ -49,6 +49,7 @@ import { normalizeThinkingMode } from "./utils/reasoningEffort";
 import {
   normalizeCustomOutputTokens,
   normalizeOutputTokenMode,
+  normalizeTemperature,
 } from "./utils/generationLimits";
 
 // Generate a default conversation name like "New Chat 2024-05-01 13:37"
@@ -421,6 +422,7 @@ export const GlobalProvider = ({ children }) => {
       requestTimeoutSec: storedRequestTimeoutSec ?? 30,
       streamIdleTimeoutSec: storedStreamIdleTimeoutSec ?? 120,
       thinkingMode: storedThinkingMode,
+      temperature: normalizeTemperature(localStorage.getItem("temperature")),
       outputTokenMode: storedOutputTokenMode,
       customOutputTokens: storedCustomOutputTokens,
       textRagEnabled: storedTextRagEnabled,
@@ -975,6 +977,12 @@ export const GlobalProvider = ({ children }) => {
   useEffect(() => {
     localStorage.setItem("thinkingMode", String(state.thinkingMode || "auto"));
   }, [state.thinkingMode]);
+
+  useEffect(() => {
+    const temperature = normalizeTemperature(state.temperature);
+    if (temperature == null) localStorage.removeItem("temperature");
+    else localStorage.setItem("temperature", String(temperature));
+  }, [state.temperature]);
 
   useEffect(() => {
     localStorage.setItem(

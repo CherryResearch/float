@@ -14,6 +14,21 @@ from typing import Any, Dict
 
 from fastapi import FastAPI, Request
 
+_TOOL_DISPLAY_PATHS = {"/api/chat/tool-display-receipt", "/chat/tool-display-receipt"}
+
+
+def _include_uvicorn_access(record: logging.LogRecord) -> bool:
+    # Uvicorn's CLI access logger receives (client, method, target, version, status).
+    args = record.args
+    return not (
+        isinstance(args, tuple)
+        and len(args) == 5
+        and args[1] == "POST"
+        and isinstance(args[2], str)
+        and args[2].partition("?")[0] in _TOOL_DISPLAY_PATHS
+    )
+
+
 # Context to hold per-request ID for log enrichment
 request_id_context: ContextVar[str | None] = ContextVar(
     "request_id",
@@ -190,6 +205,7 @@ def configure_logging(config: Dict[str, Any] | None = None) -> None:
     access_handler.addFilter(RequestIdFilter())
     access_logger.addHandler(access_handler)
     access_logger.setLevel(level)
+    logging.getLogger("uvicorn.access").addFilter(_include_uvicorn_access)
 
 
 def configure_tracing(config: Dict[str, Any] | None = None) -> None:
@@ -308,6 +324,10 @@ def init_telemetry(app: FastAPI, config: Dict[str, Any]) -> None:
         # Log access line after response is ready using an app-specific logger
         logger = logging.getLogger("float.access")
         path = str(request.url.path)
+        if request.method == "POST" and path in _TOOL_DISPLAY_PATHS:
+            # The diagnostic writes its own compact event. Avoid a second access
+            # event with network identifiers for each browser observation.
+            return response
         # Downgrade very chatty endpoints to DEBUG to keep console succinct
         noisy_prefixes = (
             "/health",

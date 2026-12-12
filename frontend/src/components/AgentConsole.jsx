@@ -14,6 +14,7 @@ import "../styles/ToolPayload.css";
 import ActionHistoryPanel from "./ActionHistoryPanel";
 import BrowserSessionDialog from "./BrowserSessionDialog";
 import ConsoleObjectCard from "./ConsoleObjectCard";
+import LocalRuntimeDialog from "./LocalRuntimeDialog";
 import ToolEditorModal from "./ToolEditorModal";
 import ToolPayloadView, {
   extractComputerPayload,
@@ -58,6 +59,7 @@ import {
   formatTokenLimit,
   outputTokenPayload,
   resolveRuntimeContextWindow,
+  temperaturePayload,
 } from "../utils/generationLimits";
 import {
   normalizeToolDisplayMode,
@@ -1580,6 +1582,7 @@ const AgentConsole = ({
   const [unloadPending, setUnloadPending] = React.useState(false);
   const [unloadError, setUnloadError] = React.useState("");
   const [resourceSnapshot, setResourceSnapshot] = React.useState([]);
+  const [hostMemory, setHostMemory] = React.useState(null);
   const [isResizing, setIsResizing] = React.useState(false);
   const [actionHistoryDetails, setActionHistoryDetails] = React.useState({});
   const [openActionHistoryKey, setOpenActionHistoryKey] = React.useState("");
@@ -3365,9 +3368,11 @@ const AgentConsole = ({
     try {
       const res = await axios.get("/api/agents/resources");
       setResourceSnapshot(res?.data?.resources || []);
+      setHostMemory(res?.data?.host_memory || null);
     } catch (err) {
       void err;
       setResourceSnapshot((prev) => prev);
+      setHostMemory(null);
     }
   }, [backendReady]);
 
@@ -4793,6 +4798,7 @@ const AgentConsole = ({
           workflow,
           ...thinkingPayload,
           ...outputTokensPayload,
+          ...(mode === "server" ? temperaturePayload(state.temperature) : {}),
           tools: retryAttempt
             ? baseTools.map((tool) => ({ id: tool.id || tool.request_id }))
             : batch,
@@ -4833,6 +4839,9 @@ const AgentConsole = ({
       resolveContinueTarget,
       setState,
       state.thinkingMode,
+      state.outputTokenMode,
+      state.customOutputTokens,
+      state.temperature,
     ],
   );
 
@@ -7560,7 +7569,7 @@ const AgentConsole = ({
           normalizeModelId(model) === normalizeModelId(requestedServerModel)) &&
         normalizeModelId(loadedServerModel) !== normalizeModelId(requestedServerModel);
 
-      return (
+      const serverPanel = (
         <ConsoleObjectCard
           title="runtime"
           subtitle={laneLabel}
@@ -7634,6 +7643,7 @@ const AgentConsole = ({
           </div>
         </ConsoleObjectCard>
       );
+      return serverPanel;
     }
     if (usingProviderRuntime && selectedLocalProvider) {
       const providerRuntime = providerStatus || runtime || {};
@@ -8776,7 +8786,26 @@ const AgentConsole = ({
         </div>
       </div>
       <div className="agent-console-body" ref={scrollBodyRef}>
-        {renderRuntimePanel()}
+        {!runtimePanelHidden ? <LocalRuntimeDialog
+          serverUrl={state.serverUrl || ""}
+          presetId={state.serverPresetId || ""}
+          backendReady={backendReady}
+          state={state}
+          setState={setState}
+          runtimeSnapshot={state.backendMode === "server" ? serverRuntime || {} : usingProviderRuntime ? { ...providerStatus, memory: providerStatus?.memory || runtimeStatus?.memory } : runtimeStatus || {}}
+          runtimeLoading={state.backendMode === "server" ? serverRuntimeLoading : usingProviderRuntime ? providerSnapshotLoading : runtimeLoading}
+          runtimeError={state.backendMode === "server" ? serverRuntimeError : usingProviderRuntime ? providerSnapshotError : runtimeError}
+          contextLength={contextLimit}
+          contextBudget={contextBudget}
+          retrieval={runtimeRagOperation}
+          hostMemory={hostMemory}
+          fallback={renderRuntimePanel()}
+          onRuntimeChanged={() => {
+            if (state.backendMode === "server") void fetchServerRuntimeStatus({ refresh: true });
+            else if (usingProviderRuntime) void fetchProviderSnapshot({ refresh: true });
+            else if (state.backendMode === "local") void fetchRuntimeStatus();
+          }}
+        /> : null}
         {renderSyncInbox()}
         {showStandaloneActionHistory && !actionHistoryHidden ? (
           <ActionHistoryPanel

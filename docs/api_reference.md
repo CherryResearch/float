@@ -1,6 +1,6 @@
 # Float API Reference
 
-Updated 2026-11-24
+Updated 2026-12-08
 
 This is a curated reference for the current local FastAPI surface. Most routes are mounted under `/api`; root health probes also exist at `/` and `/health`.
 
@@ -22,6 +22,7 @@ The implementation source of truth is the router aggregate in `backend/app/route
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/api/chat` | `POST` | Main chat entrypoint. Accepts mode, model/runtime hints, prompt text, attachments, and workflow context. |
+| `/api/chat/tool-display-receipt` | `POST` | Best-effort observation from the chat view of its latest visible tool reply. The body contains turn identifiers for lookup, a status and badge, an answer category and bounded counts. Returns an empty 204 even when ignored. |
 | `/api/chat/continue` | `POST` | Continue after tool decisions/results or regenerate from saved assistant state. To retry a failed model response after a tool finished, send the latest assistant message ID and its `metadata.tool_continuation_attempt` as `retry_failed_continuation_attempt` (older turns use `metadata.tool_continuation_rounds` for the attempt number). Float reuses the saved tool result. An approved local history investigation returns its display-only answer in `private_memory_answer` with `Cache-Control: no-store`. Use `message` for transcript storage and sync. |
 | `/api/llm/generate` | `POST` | Lower-level generation endpoint used by tests and internal callers. |
 | `/api/stream/thoughts` | `GET` | SSE stream for thought/tool/agent-console events. |
@@ -30,11 +31,28 @@ The implementation source of truth is the router aggregate in `backend/app/route
 
 Chat modes are `api`, `local`, and `server`.
 
+For a tool follow-up, inspect `metadata.status` and `metadata.tool_continuation_final_answer`. A successful HTTP response can still carry another tool proposal or a partial result. If the text-only retry has no answer, `continuation_stop_reason` can be `empty_after_tool_results`. The local chat diagnostic records the returned status, final-answer marker and recognized stop reason without copying the reply or tool result into that event. Private no-store responses skip the event.
+
+For display problems, compare `chat_continuation_response` and `chat_tool_reply_displayed` in the [local chat log](data_directory.md#local-chat-diagnostics). They share a `turn_key`. The browser reports whether the answer area showed no text, a recognized count-only summary, or other text. It also reports the badge it rendered, which can differ from the backend status. A missing observation is inconclusive. A visible answer does not establish that the user read it or that its contents were correct.
+
 - `api` uses the configured OpenAI-compatible API URL, defaulting to OpenAI Responses.
 - `local` uses direct local Transformers or a managed local provider marker such as LM Studio/Ollama.
 - `server` uses a preset or user-supplied OpenAI-compatible `server_url` and does not manage that server process. Presets keep bearer tokens in named process environment variables. Tinker inventory is account-aware and includes supported base models plus the account's sampler checkpoints.
 
 The chat, continuation, and generation request models accept `thinking` as a boolean, named level, or numeric effort. Named levels are `none`, `minimal`, `low`, `medium`, `high`, and `xhigh`; numeric efforts are clamped to `0` through `0.99`. Tinker / Inkling receives numeric effort directly, while other recognized reasoning models round it to the nearest named level. These requests also accept optional `max_output_tokens` from `1` through `2000000`. Omitting it leaves the cap to the provider; it is not inferred from reasoning effort. Float returns `metadata.reasoning` for effort details and `metadata.generation` with the explicit maximum or `provider_default`. A provider finish reason such as `length` is reported as `output_truncated` with termination category `output_token_limit`; unsupported reasoning controls, context-window failures, and output-token failures receive separate error categories and hints. Live voice keeps its own provider/session output behavior.
+
+Chat, continuation, and generation also accept optional finite numeric `temperature` from `0` through `2`. Omission leaves provider defaults intact; Float's Maya controls send this preference only for Server/LAN requests, including tool continuations.
+
+### Maya Runtime Controls
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/api/llm/runtime/selection` | `GET` | Read the configured mode, engine and requested model for Float's terminal. Does not load a model or contact the provider. |
+| `/api/llm/maya/status` | `GET` | Verify a local Maya server and return filtered model, context, defaults, capabilities, busy state, and machine memory metadata. |
+| `/api/llm/maya/load`, `/api/llm/maya/unload` | `POST` | Load or unload the current shared model when Maya advertises management support. |
+| `/api/llm/maya/context` | `POST` | Request a shared context reload using `context_length`; poll status for completion or reversion. |
+
+These routes accept `server_url` and optional `preset_id`; POST requests also accept the expected `model` to reject stale selections. Management is restricted to verified Maya on loopback or a saved private-IP target, with redirects disabled. The browser currently discovers Maya controls for localhost endpoints. Missing telemetry is unknown, and memory totals include other processes. These controls do not launch Maya's server process, read its conversations, or change shared sampling defaults.
 
 ## Voice And Live Streaming
 

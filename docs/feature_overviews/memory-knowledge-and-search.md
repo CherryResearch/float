@@ -67,7 +67,7 @@ When local chat retrieves two current sources that you accepted as an exact dupl
 
 On the owning device, local recall can follow one accepted dated relationship to a supporting note. For example, a job-leave note can lead to the program's end-date note even when the question names only the employer. Automatic chat uses an indexed, eligible current note within the configured source limit. Its source key appears alongside its wording. Reopening the decision withdraws the link. Each note still has to pass the visibility checks on the next lookup.
 
-When a model needs to verify a claim, it can use the key or document ID from `source_ref` in its next `recall` query. It can ask the same tool for earlier wording on the owner’s device. Similar key suggestions have their own resolved keys, and an unavailable search index is reported separately from a successful search with no matches.
+When a model needs to verify a claim, it can reopen a memory with `recall(query="memory_key:<key>")` or a document with `recall(query="knowledge_id:<id>")`. Copy the exact key or ID from the returned `source_ref`. Use `read_file` for file paths returned by a workspace listing. It can ask the same tool for earlier wording on the owner’s device. Similar key suggestions have their own resolved keys, and an unavailable search index is reported separately from a successful search with no matches.
 
 To inspect a hit's graph evidence, pass its `source_ref.key` to `graph.query` as `memory_key` on the owning device. Follow a returned participant ID to explore other relationships.
 

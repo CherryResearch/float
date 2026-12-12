@@ -163,6 +163,7 @@ def _run_compose_service(
     *,
     action: str,
     console: LauncherConsole | None = None,
+    diagnostic: bool = False,
 ) -> bool:
     compose_cmd = _resolve_compose_command()
     if not compose_cmd:
@@ -177,7 +178,9 @@ def _run_compose_service(
         if console is None:
             proc = subprocess.run(cmd, cwd=basedir, check=False)
         else:
-            proc = console.run(cmd, source="redis", cwd=basedir, check=False)
+            proc = console.run(
+                cmd, source="redis", cwd=basedir, check=False, diagnostic=diagnostic
+            )
         return proc.returncode == 0
     except Exception:
         return False
@@ -311,7 +314,7 @@ def main():
         "--with-worker",
         dest="with_worker",
         action="store_true",
-        default=True,
+        default=None,
         help="Start a local Celery worker process for background-task testing (default: on).",
     )
     parser.add_argument(
@@ -324,7 +327,7 @@ def main():
         "--with-redis",
         dest="with_redis",
         action="store_true",
-        default=True,
+        default=None,
         help="Start the local Redis broker via Docker Compose on host port 6380 (default: on).",
     )
     parser.add_argument(
@@ -354,12 +357,18 @@ def main():
         help="Start frontend only (skip backend)",
     )
     args = parser.parse_args()
+    args.background_explicit = (
+        args.agents or args.with_worker is True or args.with_redis is True
+    )
+    args.with_worker = True if args.with_worker is None else args.with_worker
+    args.with_redis = True if args.with_redis is None else args.with_redis
 
     with LauncherConsole(plain=args.plain, pinned=not args.no_pinned_header) as console:
         _run(args, console)
 
 
 def _run(args, console: LauncherConsole):
+    automatic_background = not getattr(args, "background_explicit", True)
     basedir = os.path.dirname(os.path.abspath(__file__))
     explicit_backend_host = str(
         args.backend_host or os.getenv("FLOAT_BACKEND_HOST") or ""
@@ -390,6 +399,8 @@ def _run(args, console: LauncherConsole):
         args.with_worker = False
         args.with_redis = False
 
+    requested_worker, requested_redis = args.with_worker, args.with_redis
+
     if args.skip_backend and args.skip_frontend:
         console.log("[INFO] Nothing to start. Exiting.")
         sys.exit(0)
@@ -419,7 +430,8 @@ def _run(args, console: LauncherConsole):
             console.log(
                 "[WARN] Python package 'redis' is not installed in this environment. "
                 "Run 'poetry install' to repair the base environment before using "
-                "--with-worker, --with-redis, or --agents."
+                "--with-worker, --with-redis, or --agents.",
+                diagnostic=automatic_background,
             )
         args.with_worker = False
         args.with_redis = False
@@ -626,7 +638,13 @@ def _run(args, console: LauncherConsole):
                 redis_ready = True
             else:
                 console.log("[INFO] Starting Redis broker via Docker Compose...")
-                if _run_compose_service(basedir, "redis", action="up", console=console):
+                if _run_compose_service(
+                    basedir,
+                    "redis",
+                    action="up",
+                    console=console,
+                    diagnostic=automatic_background,
+                ):
                     if _wait_for_port("127.0.0.1", 6380, timeout_seconds=15.0):
                         managed_redis = True
                         redis_ready = True
@@ -634,12 +652,14 @@ def _run(args, console: LauncherConsole):
                     else:
                         console.log(
                             "[WARN] Redis compose service started but 127.0.0.1:6380 "
-                            "did not become reachable in time."
+                            "did not become reachable in time.",
+                            diagnostic=automatic_background,
                         )
                 else:
                     console.log(
                         "[WARN] Could not start Redis via Docker Compose. "
-                        "Install Docker or start a broker manually."
+                        "Install Docker or start a broker manually.",
+                        diagnostic=automatic_background,
                     )
             if not redis_ready:
                 args.with_redis = False
@@ -666,7 +686,8 @@ def _run(args, console: LauncherConsole):
             if broker_reachable is False:
                 console.log(
                     f"[WARN] Celery broker {broker_url} is unavailable. "
-                    "Skipping worker startup."
+                    "Skipping worker startup.",
+                    diagnostic=automatic_background,
                 )
                 args.with_worker = False
             else:
@@ -752,6 +773,13 @@ def _run(args, console: LauncherConsole):
 
         _update_header()
 
+        jobs_status = "off"
+        if requested_worker:
+            jobs_status = "ready" if worker_started else "offline"
+        elif requested_redis:
+            jobs_status = "broker ready" if redis_ready else "offline"
+        console.set_jobs_status(jobs_status)
+
         # Persist sticky state
         if not args.skip_backend or not args.skip_frontend:
             if not args.skip_backend:
@@ -777,6 +805,7 @@ def _run(args, console: LauncherConsole):
         try:
             while True:
                 console.refresh()
+                console.sample_runtime()
                 time.sleep(1)
         except KeyboardInterrupt:
             shutdown(None, None)

@@ -58,7 +58,11 @@ from app.provider_transports.openai_responses_ws import (
 from app.provider_transports.openai_responses_ws import (
     extract_response_tool_text as _extract_responses_tool_text,
 )
-from app.server_presets import resolve_server_auth_token, server_trust_warning
+from app.server_presets import (
+    find_server_preset,
+    resolve_server_auth_token,
+    server_trust_warning,
+)
 from app.utils import blob_store
 from app.utils.attachment_metadata import sanitize_attachment_source_url
 from app.utils.blob_store import get_blob as load_blob
@@ -71,6 +75,7 @@ from app.utils.privacy_policy import (
     DataPolicy,
     PrivacyCleanupError,
     data_policy_scope,
+    is_loopback_endpoint,
     local_only_transport_required,
     policy_for_destination,
     require_allowed_endpoint,
@@ -3686,9 +3691,12 @@ class LLMService:
         stream_consumer: Optional[Callable[[Dict[str, Any]], None]] = None,
         stream_message_id: Optional[str] = None,
         _data_policy: Optional[DataPolicy] = None,
+        mode: Optional[str] = None,
         **kwargs,
     ):
         """Generate text using the selected mode and context."""
+        # A concurrent chat may change the shared default while this turn runs.
+        generation_mode = self.mode if mode is None else mode
         with data_policy_scope(_data_policy):
             return self._generate_for_destination(
                 prompt,
@@ -3697,6 +3705,7 @@ class LLMService:
                 response_format,
                 stream_consumer,
                 stream_message_id,
+                mode=generation_mode,
                 **kwargs,
             )
 
@@ -3708,6 +3717,7 @@ class LLMService:
         response_format,
         stream_consumer,
         stream_message_id,
+        mode,
         **kwargs,
     ):
         if context:
@@ -3726,7 +3736,7 @@ class LLMService:
                 + json.dumps(soul_excerpt, ensure_ascii=False)
             )
 
-        if self.mode == "api":
+        if mode == "api":
             return self._generate_via_api(
                 prompt,
                 ctx,
@@ -3734,9 +3744,10 @@ class LLMService:
                 response_format=response_format,
                 stream_consumer=stream_consumer,
                 stream_message_id=stream_message_id,
+                mode=mode,
                 **kwargs,
             )
-        elif self.mode == "server":
+        elif mode == "server":
             # Reuse API flow but target server_url and relax API key requirement
             return self._generate_via_api(
                 prompt,
@@ -3745,9 +3756,10 @@ class LLMService:
                 response_format=response_format,
                 stream_consumer=stream_consumer,
                 stream_message_id=stream_message_id,
+                mode=mode,
                 **kwargs,
             )
-        elif self.mode == "local":
+        elif mode == "local":
             self._load_local_model(override_model_name=kwargs.get("model"))
             return self._generate_via_local(
                 prompt,
@@ -3756,12 +3768,12 @@ class LLMService:
                 response_format=response_format,
                 **kwargs,
             )
-        elif self.mode == "dynamic":
+        elif mode == "dynamic":
             return self._generate_via_dynamic(
                 prompt, ctx, response_format=response_format, **kwargs
             )
         else:
-            raise ValueError(f"Invalid mode: {self.mode}")
+            raise ValueError(f"Invalid mode: {mode}")
 
     def _prepare_payload(
         self, prompt: str, ctx: ModelContext, **kwargs
@@ -3819,11 +3831,13 @@ class LLMService:
         response_format: Optional[str] = None,
         stream_consumer: Optional[Callable[[Dict[str, Any]], None]] = None,
         stream_message_id: Optional[str] = None,
+        mode: Optional[str] = None,
         **kwargs,
     ):
         """
         Generate text via an OpenAI-style Chat Completion API.
         """
+        mode = self.mode if mode is None else mode
 
         def _provider_failure_text(category: str) -> str:
             messages = {
@@ -4375,7 +4389,7 @@ class LLMService:
         # through the shared OpenAI-compatible transport without mutating global config.
         server_url_override = kwargs.pop("server_url", None)
         api_key_override = kwargs.pop("api_key", None)
-        use_server = self.mode == "server"
+        use_server = mode == "server"
         raw_server_url = (
             server_url_override
             if use_server and isinstance(server_url_override, str)
@@ -4426,7 +4440,7 @@ class LLMService:
                 },
             }
         configured_url = configured_url.rstrip("/")
-        if self.mode == "api" and not api_key:
+        if mode == "api" and not api_key:
             # Strictly require key for first‑party API mode
             return {
                 "text": _provider_failure_text("api_key_missing"),
@@ -4450,6 +4464,30 @@ class LLMService:
             model = resolve_model_alias(model)
         if isinstance(model, str):
             model = model.strip()
+        maya_preset = (
+            find_server_preset(
+                self.config,
+                preset_id="maya-inkling-local",
+                base_url=raw_server_url,
+            )
+            if use_server
+            and self.config.get("server_preset_id") == "maya-inkling-local"
+            else None
+        )
+        maya_named_none = bool(
+            maya_preset
+            and maya_preset.get("id") == "maya-inkling-local"
+            and maya_preset.get("builtin")
+            and maya_preset.get("provider") == "maya"
+            and str(self.config.get("server_url") or "").strip().rstrip("/").lower()
+            == str(raw_server_url).strip().rstrip("/").lower()
+            and isinstance(reasoning, dict)
+            and reasoning.get("requested_effort") == "none"
+        )
+        if maya_named_none:
+            # Maya distinguishes named off from continuous 0.0. Keep this tied
+            # to the selected built-in endpoint, without changing Tinker/custom URLs.
+            reasoning = {**reasoning, "effort": "none"}
         if not model and not use_server:
             return {
                 "text": _provider_failure_text("model_missing"),
@@ -4465,6 +4503,20 @@ class LLMService:
         supports_native_images = _model_supports_native_images(model)
         # Prepare HTTP request
         headers = {"Content-Type": "application/json"}
+        # The local Maya monitor shows this client label beside the observed peer address.
+        if use_server and (
+            is_loopback_endpoint(configured_url)
+            or (
+                find_server_preset(
+                    self.config,
+                    base_url=raw_server_url,
+                    preset_id=self.config.get("server_preset_id"),
+                )
+                or {}
+            ).get("provider")
+            == "maya"
+        ):
+            headers["X-Float-Client"] = "Float"
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         # Optional organization routing for enterprise keys
@@ -4657,6 +4709,8 @@ class LLMService:
         messages = normalized_messages
 
         def _with_vision_metadata(result: Dict[str, Any]) -> Dict[str, Any]:
+            if maya_named_none and payload.get("reasoning_effort") == "none":
+                result.setdefault("metadata", {})["reasoning_effort_sent"] = "none"
             native_image_parts = _count_native_image_message_parts(messages)
             if (
                 native_image_parts
@@ -4955,7 +5009,7 @@ class LLMService:
             self._openai_responses_ws_enabled()
             # Local-only requests use HTTP, where redirects are disabled below.
             and not local_only_transport_required()
-            and self.mode == "api"
+            and mode == "api"
             and not use_server
             and url.endswith(suffix_resp)
             and not native_tools_present
@@ -5410,7 +5464,7 @@ class LLMService:
                     pass
         # Parse JSON
         data = response.json()
-        if capture_raw_api and self.mode == "api":
+        if capture_raw_api and mode == "api":
             try:
                 capture_path = write_oai_api_capture(
                     endpoint=url,

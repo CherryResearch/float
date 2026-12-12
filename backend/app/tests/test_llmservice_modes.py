@@ -875,6 +875,37 @@ def test_normalize_server_url_adds_http_scheme_for_bare_host():
     )
 
 
+@pytest.mark.parametrize(
+    ("url", "label"),
+    [
+        ("http://127.0.0.1:18000/v1", "Float"),
+        ("https://unrelated.example.test/v1", None),
+    ],
+)
+def test_local_chat_identifies_float_for_live_observers(monkeypatch, url, label):
+    sent = []
+
+    def post(*args, **kwargs):
+        sent.append(kwargs["headers"])
+        return DummyApiResponse(
+            {
+                "model": "inkling-2-mini",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "Hello."},
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+        )
+
+    monkeypatch.setattr("app.base_services.http_session.post", post)
+    service = LLMService(mode="server", config={"server_url": url})
+    result = service.generate("Hello", model="inkling-2-mini")
+    assert result["text"] == "Hello."
+    assert sent[0].get("X-Float-Client") == label
+
+
 def test_tinker_server_uses_tinker_key_and_reasoning_content(monkeypatch):
     from app.server_presets import TINKER_OPENAI_BASE_URL
 
@@ -916,6 +947,7 @@ def test_tinker_server_uses_tinker_key_and_reasoning_content(monkeypatch):
         model=model,
         reasoning={"effort": "high"},
         output_token_limit=65536,
+        temperature=0.7,
         native_tool_definitions=[
             {
                 "name": "tool_info",
@@ -934,6 +966,7 @@ def test_tinker_server_uses_tinker_key_and_reasoning_content(monkeypatch):
     assert captured["payload"]["model"] == model
     assert captured["payload"]["reasoning_effort"] == "high"
     assert captured["payload"]["max_tokens"] == 65536
+    assert captured["payload"]["temperature"] == 0.7
     assert captured["payload"]["tools"] == [
         {
             "type": "function",

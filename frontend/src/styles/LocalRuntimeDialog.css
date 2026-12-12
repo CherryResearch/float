@@ -1,0 +1,319 @@
+.local-runtime-card,
+.local-runtime-dialog {
+  --runtime-vram: var(--theme-c1-med);
+  --runtime-ram: var(--theme-c2-dark);
+  --runtime-muted: color-mix(in oklab, var(--color-text) 86%, var(--color-surface) 14%);
+}
+
+body.dark-mode .local-runtime-card,
+body.dark-mode .local-runtime-dialog {
+  --runtime-vram: var(--theme-c1-light);
+  --runtime-ram: var(--theme-c2-light);
+}
+
+.local-runtime-card {
+  border: 1px solid color-mix(in oklab, var(--runtime-vram) 42%, var(--color-border) 58%);
+  border-left: 3px solid var(--runtime-vram);
+  border-radius: 10px;
+  padding: 0.7rem 0.8rem;
+  background: var(--color-background-secondary, #171b23);
+  color: var(--color-text, #eee);
+}
+
+.local-runtime-card-top,
+.local-runtime-dialog-title.MuiDialogTitle-root {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.local-runtime-card h3 {
+  margin: 0;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.local-runtime-card-top button,
+.local-runtime-dialog-title button {
+  margin-left: auto;
+}
+
+.local-runtime-card button,
+.local-runtime-dialog button {
+  border: 1px solid color-mix(in oklab, var(--color-text) 34%, var(--color-surface) 66%);
+  border-radius: 6px;
+  background: var(--color-neutral);
+  color: var(--color-text, #eee);
+  font: inherit;
+  font-size: 0.78rem;
+  padding: 0.4rem 0.65rem;
+  cursor: pointer;
+}
+
+.local-runtime-card-top button {
+  background: var(--control-primary-bg);
+  color: var(--control-primary-text);
+  border-color: var(--control-primary-bg);
+  font-weight: 650;
+}
+
+.local-runtime-card button:focus-visible,
+.local-runtime-dialog button:focus-visible,
+.local-runtime-dialog input:focus-visible,
+.local-runtime-dialog select:focus-visible {
+  outline: 2px solid var(--color-accent, #9bb8ff);
+  outline-offset: 2px;
+}
+
+.local-runtime-dialog button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.local-runtime-state {
+  color: var(--color-text);
+  background: var(--color-neutral);
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  padding: 0.16rem 0.45rem;
+  font-size: 0.72rem;
+  font-weight: 650;
+}
+
+.local-runtime-state[data-state="ready"],
+.local-runtime-state[data-state="usable"] {
+  background: color-mix(in oklab, var(--runtime-ram) 18%, var(--color-surface) 82%);
+  border-color: var(--runtime-ram);
+}
+
+.local-runtime-state[data-state="unreachable"],
+.local-runtime-state[data-state="unavailable"],
+.local-runtime-state[data-state="stopped"] {
+  background: color-mix(in oklab, var(--color-error) 15%, var(--color-surface) 85%);
+  border-color: var(--color-error);
+}
+
+.local-runtime-state[data-state="checking"],
+.local-runtime-state[data-state="reloading"],
+.local-runtime-state[data-state="busy"] {
+  border-color: var(--runtime-vram);
+}
+
+.local-runtime-model {
+  display: block;
+  font-size: 0.83rem;
+  line-height: 1.4;
+  margin-top: 0.45rem;
+  overflow-wrap: anywhere;
+}
+
+.local-runtime-engine {
+  margin-top: 0.15rem;
+  font-size: 0.74rem;
+  color: var(--runtime-muted);
+  overflow-wrap: anywhere;
+}
+
+.local-runtime-selection > .ui-field:first-of-type,
+.local-runtime-selection > a,
+.local-runtime-selection > p,
+.local-runtime-custom-model {
+  grid-column: 1 / -1;
+}
+
+.local-runtime-selection a,
+.local-runtime-custom-model summary {
+  font-size: 0.76rem;
+}
+
+.local-runtime-custom-model summary {
+  cursor: pointer;
+  margin-bottom: 0.5rem;
+}
+
+.local-runtime-custom-model button {
+  margin-top: 0.5rem;
+}
+
+.local-runtime-engine-details {
+  margin-top: 1rem;
+}
+
+.local-runtime-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.7rem;
+  margin-top: 0.3rem;
+  color: var(--runtime-muted);
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
+.local-runtime-dialog.MuiPaper-root {
+  background: var(--color-background-secondary, #171b23);
+  color: var(--color-text, #eee);
+  border: 1px solid color-mix(in oklab, var(--runtime-vram) 42%, var(--color-border) 58%);
+  border-radius: 12px;
+}
+
+.local-runtime-dialog-title.MuiDialogTitle-root {
+  font-size: 1rem;
+  padding: 1rem 1.3rem 0.7rem;
+}
+
+.local-runtime-dialog .MuiDialogContent-root {
+  padding: 0.5rem 1.3rem 1.3rem;
+}
+
+.local-runtime-identity {
+  display: grid;
+  gap: 0.3rem;
+  overflow-wrap: anywhere;
+  font-size: 0.85rem;
+}
+
+.local-runtime-identity > span,
+.local-runtime-note {
+  color: var(--runtime-muted);
+  font-size: 0.76rem;
+  line-height: 1.45;
+}
+
+.local-runtime-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.8rem;
+}
+
+.local-runtime-resources,
+.local-runtime-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.7rem 1rem;
+  margin-top: 1rem;
+}
+
+.local-runtime-resources > div,
+.local-runtime-fields .ui-field {
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.78rem;
+  min-width: 0;
+}
+
+.local-runtime-resources span {
+  color: var(--color-text);
+}
+
+.local-runtime-card-memory {
+  display: grid;
+  gap: 0.6rem;
+  margin-top: 0.7rem;
+}
+
+.local-runtime-memory {
+  min-width: 0;
+}
+
+.local-runtime-memory-label {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.15rem 0.5rem;
+  color: var(--color-text);
+  font-size: 0.74rem;
+  line-height: 1.5;
+}
+
+.local-runtime-memory-label > span {
+  font-weight: 650;
+}
+
+.local-runtime-memory-label strong {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.local-runtime-memory-track {
+  overflow: hidden;
+  height: 7px;
+  margin-top: 0.25rem;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--color-text) 12%, var(--color-surface) 88%);
+  border: 1px solid color-mix(in oklab, var(--color-text) 30%, var(--color-surface) 70%);
+}
+
+.local-runtime-memory-track > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--runtime-vram);
+}
+
+.local-runtime-memory--ram .local-runtime-memory-track > span {
+  background: var(--runtime-ram);
+}
+
+.local-runtime-memory-missing {
+  display: block;
+  font-size: 0.7rem;
+  color: var(--runtime-muted);
+}
+
+.local-runtime-fields {
+  border: 1px solid color-mix(in oklab, var(--runtime-vram) 32%, var(--color-border) 68%);
+  border-radius: 8px;
+  padding: 0.8rem;
+}
+
+.local-runtime-fields legend {
+  padding: 0 0.35rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+
+.local-runtime-context {
+  align-items: end;
+}
+
+.local-runtime-context p {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.local-runtime-warning {
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: var(--color-error);
+}
+
+.local-runtime-confirm {
+  border: 1px solid var(--color-error);
+  border-radius: 8px;
+  padding: 0.75rem;
+  margin-top: 1rem;
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.local-runtime-confirm p {
+  margin: 0;
+}
+
+@media (max-width: 560px) {
+  .local-runtime-dialog.MuiPaper-root {
+    margin: 12px;
+    width: calc(100% - 24px);
+    max-height: calc(100% - 24px);
+  }
+
+  .local-runtime-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .local-runtime-dialog button {
+    min-height: 40px;
+  }
+}
