@@ -17,6 +17,15 @@ _ID_PATTERN = re.compile(r"[^a-z0-9]+")
 
 BUILTIN_SERVER_PRESETS: tuple[Dict[str, Any], ...] = (
     {
+        "id": "maya-inkling-local",
+        "name": "Maya (Inkling)",
+        "provider": "maya",
+        "base_url": "http://127.0.0.1:18000/v1",
+        "api_key_env": "",
+        "description": "Run Inkling through the Maya inference server on this computer.",
+        "builtin": True,
+    },
+    {
         "id": "lm-studio-local",
         "name": "LM Studio (localhost:1234)",
         "provider": "lmstudio",

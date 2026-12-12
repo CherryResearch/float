@@ -1038,6 +1038,31 @@ describe("Chat", () => {
     expect(localStorage.getItem(CHAT_WINDOW_STORAGE_KEY)).toBeNull();
   });
 
+  it.each(["server", "api"])("scopes runtime temperature to server requests (%s)", async (mode) => {
+    const postSpy = vi.spyOn(axios, "post").mockResolvedValue({
+      data: { message: "Ready", metadata: {}, tools_used: [] },
+    });
+    try {
+      renderChat({
+        backendMode: mode,
+        apiStatus: "online",
+        apiModel: "gpt-5.4",
+        transformerModel: "inkling-2-mini",
+        temperature: 0,
+      });
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "Hello" } });
+      fireEvent.click(screen.getAllByRole("button", { name: /send message/i })[0]);
+      await waitFor(() => {
+        const call = postSpy.mock.calls.find(([url]) => url === "/api/chat");
+        expect(call).toBeTruthy();
+        if (mode === "server") expect(call[1].temperature).toBe(0);
+        else expect(call[1]).not.toHaveProperty("temperature");
+      });
+    } finally {
+      postSpy.mockRestore();
+    }
+  });
+
   it("sends explicit api mode for cloud chat requests", async () => {
     const postSpy = vi.spyOn(axios, "post").mockImplementation((url) => {
       if (url === "/api/devices/register") {

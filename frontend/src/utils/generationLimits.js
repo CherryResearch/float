@@ -7,6 +7,17 @@ import {
 
 export const MAX_CUSTOM_OUTPUT_TOKENS = 2_000_000;
 
+export const normalizeTemperature = (value) => {
+  if (value == null || typeof value === "boolean" || String(value).trim() === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 2 ? parsed : null;
+};
+
+export const temperaturePayload = (value) => {
+  const temperature = normalizeTemperature(value);
+  return temperature == null ? {} : { temperature };
+};
+
 export const OUTPUT_TOKEN_PRESETS = Object.freeze([
   { id: "4096", value: 4096, label: "4K" },
   { id: "8192", value: 8192, label: "8K" },

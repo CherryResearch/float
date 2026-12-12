@@ -3,6 +3,7 @@ import json
 
 import pytest
 from app import routes
+from app.utils.tool_args import normalize_and_sanitize_tool_args
 
 
 def _listing(path="workspace", *, names=None, truncated=False):
@@ -87,6 +88,83 @@ def test_repeated_listing_chain_keeps_latest_actual_files_in_default_budget():
     assert data["entries_omitted"] == 0
     assert "Do not guess filenames" in prompt
     assert "workspace/note.md" not in prompt
+
+
+def test_default_followup_distinguishes_recall_handles_from_local_file_paths():
+    memory_key = "Peer/workspace/project-plan.md"
+    document_id = "document-4b7"
+    events = [
+        {
+            "name": "recall",
+            "status": "invoked",
+            "args": {"query": "project plan"},
+            "result": {
+                "ok": True,
+                "data": {
+                    "key": memory_key,
+                    "source_ref": {"key": memory_key},
+                    "value": "The saved plan uses the east entrance.",
+                },
+            },
+        },
+        {
+            "name": "recall",
+            "status": "invoked",
+            "args": {"query": "project document"},
+            "result": {
+                "ok": True,
+                "data": {
+                    "matches": [
+                        {
+                            "id": "document-4b7:chunk-2",
+                            "source": "Peer/workspace/project-document.md",
+                            "source_ref": {"knowledge_id": document_id},
+                            "snippet": "The document describes the east entrance.",
+                        }
+                    ]
+                },
+            },
+        },
+        _listing(".", names=[("workspace", "directory")]),
+        _listing(names=[("verified-local.md", "file")]),
+    ]
+    snapshot = copy.deepcopy(events)
+
+    prompt = routes._tool_events_prompt_text(events)
+    encoded = prompt.split("```json\n", 1)[1].split("\n```", 1)[0]
+    payload = json.loads(encoded)
+
+    assert len(encoded) <= routes.DEFAULT_TOOL_RESULT_PROMPT_CHAR_BUDGET
+    assert len(payload) == 4
+    memory_ref = payload[0]["result"]["data"]["source_ref"]
+    document_ref = payload[1]["result"]["data"]["matches"][0]["source_ref"]
+    assert memory_ref == {"key": memory_key}
+    assert document_ref == {"knowledge_id": document_id}
+    assert payload[-1]["result"]["data"]["entries"] == [
+        {"read_path": "workspace/verified-local.md", "type": "file"}
+    ]
+    assert "recall(query='memory_key:<key>')" in prompt
+    assert "recall(query='knowledge_id:<id>')" in prompt
+    assert (
+        "source display label or memory key is not a verified local file path" in prompt
+    )
+    assert "read_file only with a file read_path from list_dir" in prompt
+
+    # Execute the documented conversions through the actual argument normalizer.
+    memory_args = normalize_and_sanitize_tool_args(
+        "recall", {"query": "memory_key:" + memory_ref["key"]}
+    )[1]
+    document_args = normalize_and_sanitize_tool_args(
+        "recall", {"query": "knowledge_id:" + document_ref["knowledge_id"]}
+    )[1]
+    file_args = normalize_and_sanitize_tool_args(
+        "read_file", {"path": payload[-1]["result"]["data"]["entries"][0]["read_path"]}
+    )[1]
+    assert memory_args["key"] == memory_key and memory_args["mode"] == "exact"
+    assert document_args["source_ref"] == {"knowledge_id": document_id}
+    assert document_args["mode"] == "exact"
+    assert file_args["path"] == "workspace/verified-local.md"
+    assert events == snapshot
 
 
 def test_tiny_budget_keeps_recent_failure_and_usable_prior_file_path():

@@ -6,6 +6,213 @@ import pytest
 from fastapi.testclient import TestClient
 
 
+@pytest.mark.parametrize("rounds", [0, 12])
+@pytest.mark.parametrize("truncated", [False, True])
+def test_unfinished_listing_answer_preserves_returned_entries(
+    monkeypatch, tmp_path, rounds, truncated
+):
+    app, routes, store = _prepare_chat_runtime(
+        monkeypatch,
+        tmp_path,
+        [
+            {"id": "u", "role": "user", "text": "Which files are in this folder?"},
+            {
+                "id": "a",
+                "role": "ai",
+                "text": "Requested tool list_dir.",
+                "metadata": {"tool_continuation_rounds": rounds},
+            },
+        ],
+    )
+    calls = []
+
+    def generate(*args, **kwargs):
+        calls.append(kwargs["context"])
+        return {"text": "", "tools_used": [], "metadata": {}}
+
+    monkeypatch.setattr(routes.llm_service, "generate", generate)
+    response = _post_recorded_continuation(
+        app,
+        json={
+            "session_id": "regression-session",
+            "message_id": "a",
+            "mode": "api",
+            "tools": [
+                {
+                    "id": "listing",
+                    "name": "list_dir",
+                    "args": {"path": "."},
+                    "status": "invoked",
+                    "result": {
+                        "ok": True,
+                        "data": {
+                            "count": 2,
+                            "truncated": truncated,
+                            "entries": [
+                                {
+                                    "name": "notes",
+                                    "read_path": "workspace/notes",
+                                    "type": "directory",
+                                },
+                                {
+                                    "name": "profile.txt",
+                                    "read_path": "workspace/profile.txt",
+                                    "type": "file",
+                                },
+                            ],
+                        },
+                    },
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert "workspace/notes" in payload["message"]
+    assert "workspace/profile.txt" in payload["message"]
+    assert "count=2" not in payload["message"]
+    assert ("listing incomplete" in payload["message"]) is truncated
+    assert payload["metadata"]["status"] == "partial"
+    assert payload["metadata"].get("tool_continuation_final_answer") is not True
+    assert len(calls) == (2 if rounds == 0 else 0)
+    assert (
+        store.load_conversation("regression-session")[-1]["text"] == payload["message"]
+    )
+
+
+@pytest.mark.parametrize("rounds", [0, 12])
+@pytest.mark.parametrize(
+    "blocked", [None, "withheld", "no_store", "private_receipt", "failed"]
+)
+def test_partial_recall_search_preview_respects_returned_visibility(
+    monkeypatch, tmp_path, rounds, blocked
+):
+    app, routes, store = _prepare_chat_runtime(
+        monkeypatch,
+        tmp_path,
+        [
+            {"id": "u", "role": "user", "text": "Find the project notes."},
+            {
+                "id": "a",
+                "role": "ai",
+                "text": "Requested tool recall.",
+                "metadata": {"tool_continuation_rounds": rounds},
+            },
+        ],
+    )
+    monkeypatch.setitem(app.state.config, "server_url", "http://127.0.0.1:18000/v1")
+    calls = []
+
+    def generate(*args, **kwargs):
+        calls.append(True)
+        return {"text": "", "tools_used": [], "metadata": {}}
+
+    monkeypatch.setattr(routes.llm_service, "generate", generate)
+    tool = {
+        "id": "recall-search",
+        "name": "recall",
+        "args": {"query": "project notes"},
+        "mode": "server",
+        "status": "error" if blocked == "failed" else "invoked",
+        "result": {
+            "ok": blocked != "failed",
+            "data": {
+                "mode": "hybrid",
+                "value": {"arbitrary": "STRUCTURED_VALUE_MUST_NOT_APPEAR"},
+                "matches": [
+                    {
+                        "source_ref": {"key": "project_notes"},
+                        "snippet": "UNCLASSIFIED_LOCAL_SNIPPET_MUST_NOT_APPEAR",
+                    },
+                    {
+                        "source_ref": {"knowledge_id": "public-doc-7"},
+                        "source": "Public project overview",
+                        "snippet": "The approved project overview is ready.",
+                        "metadata": {"sensitivity": "mundane"},
+                    },
+                    {
+                        "source_ref": {"key": "WITHHELD_KEY_MUST_NOT_APPEAR"},
+                        "snippet": "WITHHELD_SNIPPET_MUST_NOT_APPEAR",
+                        "metadata": {"hidden": True, "sensitivity": "mundane"},
+                    },
+                ],
+            },
+        },
+    }
+    if blocked == "withheld":
+        tool["result"]["data"]["withheld"] = True
+    if blocked == "no_store":
+        tool["result"]["metadata"] = {"no_store": True}
+    if blocked == "failed":
+        tool["result"]["error"] = "Search unavailable"
+    _record_terminal_tools(
+        app, session_id="regression-session", message_id="a", tools=[tool]
+    )
+    if blocked == "private_receipt":
+        app.state.tool_data_policies[tool["id"]]["destination"]["private"] = True
+    response = TestClient(app).post(
+        "/chat/continue",
+        json={
+            "session_id": "regression-session",
+            "message_id": "a",
+            "mode": "server",
+            "tools": [tool],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    text = payload["message"]
+    if blocked is None:
+        assert "project_notes" in text
+        assert "public-doc-7" in text
+        assert "The approved project overview is ready." in text
+    else:
+        assert "project_notes" not in text
+        assert "public-doc-7" not in text
+        assert "The approved project overview is ready." not in text
+    assert "MUST_NOT_APPEAR" not in text
+    assert payload["metadata"]["status"] == "partial"
+    assert payload["metadata"].get("tool_continuation_final_answer") is not True
+    assert payload.get("tools_used") == []
+    assert len(calls) == (0 if rounds else (1 if blocked == "failed" else 2))
+    assert store.load_conversation("regression-session")[-1]["text"] == text
+
+
+def test_recall_search_preview_is_bounded_and_requires_a_policy_receipt():
+    from app import routes
+
+    event = {
+        "name": "recall",
+        "status": "invoked",
+        "result": {
+            "data": {
+                "matches": [
+                    {
+                        "source_ref": {"key": f"note-{index}-" + "x" * 200},
+                        "snippet": "unclassified snippet",
+                    }
+                    for index in range(100)
+                ]
+            }
+        },
+    }
+    assert routes._recall_search_outcome_excerpt(event) is None
+    event["result_data_policy"] = {
+        "version": 1,
+        "mode": "server",
+        "endpoint": "http://127.0.0.1:18000/v1",
+        "external": False,
+    }
+    preview = routes._recall_search_outcome_excerpt(event)
+    assert "note-0-" in preview
+    assert "note-99-" not in preview
+    assert "unclassified snippet" not in preview
+    assert len(preview) < 300
+    assert "note-0-" not in " ".join(routes._tool_outcome_summary_lines([event]))
+
+
 def _prepare_chat_runtime(monkeypatch, tmp_path, messages, *, scope_messages=True):
     monkeypatch.setenv("FLOAT_CONV_DIR", str(tmp_path))
     conv_store = importlib.import_module("app.utils.conversation_store")
@@ -64,6 +271,48 @@ def _prepare_chat_runtime(monkeypatch, tmp_path, messages, *, scope_messages=Tru
     return app, routes, conv_store
 
 
+def test_listing_outcome_preview_is_bounded_and_marks_omitted_entries():
+    from app import routes
+
+    excerpt = routes._file_listing_outcome_excerpt(
+        {
+            "entries": [
+                {"read_path": f"workspace/{index}-" + "x" * 300, "type": "file"}
+                for index in range(20)
+            ],
+            "count": 20,
+            "truncated": True,
+        }
+    )
+
+    assert "workspace/0-" in excerpt
+    assert "workspace/19-" not in excerpt
+    assert "returned entries" in excerpt
+    assert "listing incomplete" in excerpt
+    assert len(excerpt) < 800
+
+
+def test_failed_listing_preserves_error_instead_of_previewing_stale_entries():
+    from app import routes
+
+    lines = routes._tool_outcome_summary_lines(
+        [
+            {
+                "name": "list_dir",
+                "status": "invoked",
+                "result": {
+                    "ok": False,
+                    "error": "Directory unavailable",
+                    "data": {"entries": [{"name": "stale.txt"}], "count": 1},
+                },
+            }
+        ]
+    )
+
+    assert "Directory unavailable" in " ".join(lines)
+    assert "stale.txt" not in " ".join(lines)
+
+
 def _record_terminal_tools(app, *, session_id, message_id, tools):
     from app import routes
 
@@ -101,6 +350,54 @@ def _post_recorded_continuation(app, *, json):
         tools=json.get("tools") or [],
     )
     return TestClient(app).post("/chat/continue", json=json)
+
+
+@pytest.mark.parametrize("requested_mode", ["server", "api"])
+def test_continuation_pins_mode_without_changing_the_shared_default(
+    monkeypatch, tmp_path, requested_mode
+):
+    app, routes, _ = _prepare_chat_runtime(
+        monkeypatch,
+        tmp_path,
+        [
+            {"id": "u", "role": "user", "text": "Summarize the synthetic note."},
+            {"id": "a", "role": "ai", "text": "Reading the note."},
+        ],
+    )
+    monkeypatch.setattr(routes.llm_service, "mode", "local")
+    observed = []
+
+    def generate(*args, **kwargs):
+        observed.append((kwargs.get("mode"), routes.llm_service.mode))
+        return {
+            "text": "The synthetic note says hello.",
+            "tools_used": [],
+            "metadata": {},
+        }
+
+    monkeypatch.setattr(routes.llm_service, "generate", generate)
+    response = _post_recorded_continuation(
+        app,
+        json={
+            "session_id": "regression-session",
+            "message_id": "a",
+            "mode": requested_mode,
+            "model": "inkling-2-mini",
+            "tools": [
+                {
+                    "id": "mode-bound-note",
+                    "name": "read_file",
+                    "args": {"path": "synthetic-note.txt"},
+                    "status": "invoked",
+                    "result": {"ok": True, "data": {"text": "hello"}},
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert observed == [(requested_mode, "local")]
+    assert routes.llm_service.mode == "local"
 
 
 @pytest.mark.parametrize(

@@ -7,13 +7,14 @@ import axios from "axios";
 vi.mock("../../main", () => ({ GlobalContext: require("react").createContext({}) }));
 import { GlobalContext } from "../../main";
 import Chat from "../Chat";
+import HistorySidebar from "../HistorySidebar";
 import AgentConsole from "../AgentConsole";
 import usePrivateHistoryAnswer from "../../hooks/usePrivateHistoryAnswer";
 
 describe("Chat request lifecycle", () => {
   afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); localStorage.clear(); });
   const base = { conversation: [], history: [], sessionId: "a", backendMode: "api", apiStatus: "online", apiModel: "slow-model", approvalLevel: "all" };
-  const renderStatefulChat = (initialState = base) => {
+  const renderStatefulChat = (initialState = base, sidebar = null) => {
     let current;
     let update;
     let selectedMessage;
@@ -24,7 +25,7 @@ describe("Chat request lifecycle", () => {
       current = state;
       update = setState;
       selectedMessage = activeMessageId;
-      return <GlobalContext.Provider value={{ state, setState }}><Chat activeMessageId={activeMessageId} setActiveMessageId={setActiveMessageId}
+      return <GlobalContext.Provider value={{ state, setState }}>{sidebar}<Chat activeMessageId={activeMessageId} setActiveMessageId={setActiveMessageId}
         privateAnswer={privateReply.answer} receivePrivateAnswer={privateReply.receiveFor} dismissPrivateAnswer={privateReply.dismiss} /></GlobalContext.Provider>;
     }
     render(<MemoryRouter><Harness /></MemoryRouter>);
@@ -272,6 +273,35 @@ describe("Chat request lifecycle", () => {
     id: "recall-1", name: "recall", status: "invoked",
     args: { query: "weekly notes" }, result: { ok: true, data: ["fixture"] },
   };
+
+  it("reopens a saved tool answer from history without repeating the work", async ({ onTestFinished }) => {
+    onTestFinished(() => sessionStorage.removeItem("float:conv-loaded:handoff"));
+    const answer = "The handoff is due on Friday.";
+    const messages = [
+      { id: "turn:user", role: "user", text: "When is the handoff?" },
+      { id: "turn", role: "ai", text: answer, tools: [savedRecall], metadata: {
+        status: "complete", tool_continued: true, tool_continuation_final_answer: true,
+        tool_response_pending: true, tool_result_continuation_pending: true,
+      } },
+    ];
+    const conversations = [{ name: "handoff", display_name: "Weekly notes", message_count: 2 }];
+    vi.spyOn(axios, "get").mockImplementation(async (url) => {
+      if (url === "/api/conversations") return { data: { conversations } };
+      if (url === "/api/conversations/handoff") return { data: { messages } };
+      return { data: {} };
+    });
+    const post = vi.spyOn(axios, "post").mockResolvedValue({ data: {} });
+
+    renderStatefulChat(base, <HistorySidebar collapsed={false} onToggle={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Weekly notes" }));
+
+    expect(await screen.findByText(answer)).toBeVisible();
+    expect(screen.queryByText(/^(tool done|using tool|partial)$/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /continue generating/i })).toBeNull();
+    const replay = ["/api/chat", "/api/chat/continue", "/api/tools/decision", "/api/tools/invoke"];
+    expect(post.mock.calls.filter(([url]) => replay.includes(url))).toHaveLength(0);
+  });
+
   const providerFailure = {
     message: "Float could not connect to the model provider.",
     metadata: {

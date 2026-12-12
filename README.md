@@ -97,6 +97,13 @@ Then launch the servers with the provided CLI:
 poetry run float
 ```
 
+The terminal keeps the host name, IP addresses, local URLs, selected engine,
+model and health in a fixed header. Where available, it shows GPU VRAM and system RAM side by side.
+With Maya selected, the header also shows Inkling's load state, context and
+sampling defaults. Scrollback stays quiet after the ready message unless a
+problem needs attention or a failed request recovers. Use `--plain` for the
+full service output or `--no-pinned-header` for service output with a banner.
+
 Optional computer-use bootstrap:
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/bootstrap_computer_use.ps1
@@ -125,6 +132,8 @@ Managed local providers:
 
 The provider path uses an OpenAI-compatible transport such as `http://<host>:<port>/v1`.
 `Server/LAN` is separate: it points at an already-running OpenAI-compatible server via `server_url` and does not use the local provider manager.
+
+To use Inkling locally, choose **Maya (Inkling)** in the runtime card's settings. The [local Maya setup guide](#inkling-2-mini-via-maya) explains how to connect Float to a running server.
 
 Server/LAN settings include built-in presets for localhost LM Studio and Ollama, Tinker / Inkling, Anthropic / Claude compatibility, Gemini's OpenAI-compatible API, and OpenRouter. You can also save custom OpenAI-compatible endpoints. Presets store connection metadata and the name of an environment variable, never the API-key value itself. Tinker model refresh uses the authenticated account to list supported base models plus sampler checkpoints such as custom fine-tunes; select the returned `tinker://.../sampler_weights/...` model id like any other Server/LAN model. OpenAI remains the default Cloud API lane.
 
@@ -165,6 +174,23 @@ Provider presets are a common inference interface, not a claim of native API par
 
 If local Transformers fails on BF16/MXFP4/CUDA mismatches, switch to a managed quantized runtime such as `lmstudio` or `ollama`.
 If the model you have is a raw `.gguf`, do not treat it like a direct local Transformers checkpoint. Run it behind LM Studio, Ollama, or another OpenAI-compatible server first.
+
+### Inkling 2 Mini via Maya
+
+Run [Maya for Inkling 2 Mini](https://github.com/alesha-pro/maya-inkling-mini) as a separate local inference server. Follow [Maya's setup guide](https://github.com/alesha-pro/maya-inkling-mini/blob/main/docs/INKLING2-MINI.md) to build or install the runtime, select a supported Inkling 2 Mini GGUF, and start the server. For a 12 GB NVIDIA card, **16,384 tokens** is a tested starting point with the `UD-IQ3_XXS` weights and a 7 GB expert cache, not a requirement or a maximum.
+
+On the same host, open the runtime card's **Settings** and choose **Maya (Inkling)**. The preset uses the values below. For a different address, choose **Custom server endpoint** and enter its API base.
+
+| Setting | Value |
+| --- | --- |
+| Base URL | `http://127.0.0.1:18000/v1` |
+| Model ID | `inkling-2-mini` |
+
+This is the local Maya endpoint, not the hosted **Tinker / Inkling** preset. Check `http://127.0.0.1:18000/health` before sending a chat. Keep Maya on loopback when it shares a host with the Float backend. A phone or browser connects to **Float**, not directly to Maya; `127.0.0.1` here is relative to the Float backend.
+
+With this setup, float can request a tool, run it after approval, and send the result back to Inkling for an answer. Start Maya separately. With the built-in **Maya (Inkling)** preset selected at its configured loopback endpoint, named thinking `none` sends the literal string `"none"` to turn thinking off. Numeric `0.0` remains a continuous effort value. Tinker and custom endpoints keep their existing behavior.
+
+**Related work:** [ErisInky](https://github.com/Eriskii/erisinky) is a separate Inkling runtime with an Apple Silicon/Metal path. [Eris's Inkling iKV research](https://eriskii.net/research/inkling-ikv) explores reusing precomputed context to reduce prompt processing. Neither is required for the Maya setup or verified as part of this Float integration.
 
 ### Gemma 4 runtime lanes
 
@@ -336,6 +362,24 @@ poetry run pytest -vv -m api backend/app/tests
 # Run local tests (marked `local`)
 poetry run pytest -vv -m local backend/app/tests
 ```
+
+#### Quick chat check before a release
+
+With Inkling loaded in Maya on this computer, run the following from the candidate checkout.
+
+```bash
+poetry run python scripts/chat_smoke.py
+```
+
+The check runs a disposable copy of the backend with fresh settings and data.
+It asks an ordinary question, approves a Workspace listing and file read, then
+checks that the answer contains the random pickup code from that file. Replaying
+the last result and reopening the saved turn must preserve the answer. A failed
+check exits nonzero. The default is `inkling-2-mini` on `127.0.0.1:18000`.
+Use `--port` and `--model` for another local Chat Completions server.
+
+The regular pytest suite runs the same flow against a scripted local provider.
+It works offline. The live command checks that the loaded model can do the task.
 
 ### Data Directory
 

@@ -9,6 +9,7 @@ from app.local_providers.selection import (
     provider_model_for_action,
     provider_runtime_response,
 )
+from app.routers.maya_runtime import router as maya_runtime_router
 from app.server_presets import (
     find_server_preset,
     resolve_server_auth_token,
@@ -46,6 +47,48 @@ def resolve_provider_for_request(
 
 def create_provider_router(provider_manager: LocalProviderManager) -> APIRouter:
     router = APIRouter()
+    router.include_router(maya_runtime_router)
+
+    @router.get("/llm/runtime/selection")
+    async def runtime_selection(request: Request):
+        """The configured Float destination, without probing a model or returning secrets."""
+        cfg = request.app.state.config
+        mode = cfg.get("mode") or "api"
+        model = cfg.get("transformer_model") or ""
+        provider = ""
+        maya_candidate = False
+        if mode == "server":
+            preset = (
+                find_server_preset(
+                    cfg,
+                    base_url=cfg.get("server_url"),
+                    preset_id=cfg.get("server_preset_id"),
+                )
+                or {}
+            )
+            engine = preset.get("name") or "Custom server"
+            provider = preset.get("provider") or ""
+            # Older installs may already have a personal preset for the same Maya instance.
+            canonical = find_server_preset({}, base_url=cfg.get("server_url")) or {}
+            maya_candidate = provider == "maya" or canonical.get("provider") == "maya"
+        elif mode == "local":
+            provider = effective_provider_for_runtime(cfg, requested_model=model) or ""
+            engine = {"lmstudio": "LM Studio", "ollama": "Ollama"}.get(
+                provider, provider or "Transformers"
+            )
+            if provider:
+                model = cfg.get("local_provider_preferred_model") or ""
+        elif mode == "dynamic":
+            engine, model = "Dynamic", cfg.get("dynamic_model") or ""
+        else:
+            engine, model = "Cloud API", cfg.get("api_model") or ""
+        return {
+            "mode": mode,
+            "engine": engine,
+            "provider": provider,
+            "model": model,
+            "maya_candidate": maya_candidate,
+        }
 
     @router.get("/llm/provider/status")
     async def provider_status(

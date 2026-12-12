@@ -149,6 +149,7 @@ from app.memory_consolidation_job_routes import memory_console_record
 from app.routes_memory_consolidation import router as memory_consolidation_router
 from app.services.memory_consolidation import MemoryConsolidation
 from app.routers import device_sync as device_sync_routes
+from app.routers.chat_diagnostics import router as chat_diagnostics_router
 from app.routers.model_catalog import router as model_catalog_router
 from app.routers import model_filesystem as model_filesystem_routes
 from app.routers.model_jobs import router as model_jobs_router
@@ -227,7 +228,7 @@ from app.utils.blob_store import (
     resolve_managed_path,
     BLOBS_DIR,
 )
-from app.utils.hardware import torch_cuda_diagnostics
+from app.utils.hardware import system_memory_snapshot, torch_cuda_diagnostics
 from app.utils.tokenizer import CustomTokenizer
 from app.workflow_profiles import (
     CLIENT_RESOLUTION_TOOLS,
@@ -372,6 +373,7 @@ from app.local_providers.selection import (
 from app.utils.chat_log import (
     log_chat_request,
     log_chat_response,
+    log_continuation_outcome,
     log_history_save,
     log_thought_delta,
     log_tool_event,
@@ -481,6 +483,7 @@ def _context_schema_to_service_context(context: Any) -> ServiceContext:
 
 router = APIRouter()
 router.include_router(graph_router)
+router.include_router(chat_diagnostics_router)
 router.include_router(workspace_files_router)
 router.include_router(soul_router)
 router.include_router(memory_consolidation_router)
@@ -1910,6 +1913,7 @@ def _reasoning_generation_kwargs(
     *,
     model: Optional[str],
     max_output_tokens: Any = None,
+    temperature: Optional[float] = None,
 ) -> Dict[str, Any]:
     reasoning = _reasoning_payload_for_model(thinking, model=model)
     output_token_limit = _normalize_output_token_limit(max_output_tokens)
@@ -1918,6 +1922,8 @@ def _reasoning_generation_kwargs(
         result["reasoning"] = reasoning
     if output_token_limit is not None:
         result["output_token_limit"] = output_token_limit
+    if temperature is not None:
+        result["temperature"] = temperature
     return result
 
 
@@ -1942,7 +1948,9 @@ def _apply_reasoning_response_metadata(
     if isinstance(reasoning, dict):
         metadata["reasoning"] = {
             "requested_effort": reasoning.get("requested_effort"),
-            "effective_effort": reasoning.get("effort"),
+            "effective_effort": metadata.get(
+                "reasoning_effort_sent", reasoning.get("effort")
+            ),
             "preset": reasoning.get("preset"),
             "rounded": bool(reasoning.get("rounded")),
             "continuous": bool(reasoning.get("continuous")),
@@ -4467,7 +4475,10 @@ def _tool_events_prompt_text(
     ):
         sections.append(
             "Ground the answer in the returned memory value or matching source excerpt. "
-            "Use source_ref.key for a memory and the document ID or source for a knowledge hit. "
+            "Reopen a memory with recall(query='memory_key:<key>'), copying source_ref.key exactly. "
+            "Reopen a knowledge document with recall(query='knowledge_id:<id>'), copying "
+            "source_ref.knowledge_id exactly. A source display label or memory key is not a "
+            "verified local file path; use read_file only with a file read_path from list_dir. "
             "Suggested keys are candidates for another lookup. An empty lookup leaves the fact unresolved."
         )
     if lines:
@@ -4763,7 +4774,161 @@ def _unfulfilled_persistence_after_discovery_text() -> str:
     return "I found the relevant memory or file tool schema, but the durable write did not complete in this turn."
 
 
-def _tool_outcome_summary_lines(tools_used: Any, *, max_lines: int = 4) -> list[str]:
+def _file_listing_outcome_excerpt(result_value: Any) -> Optional[str]:
+    """Keep useful directory evidence when the model cannot finish its answer."""
+    if not isinstance(result_value, dict):
+        return None
+    listing = _wrapped_tool_result_payload(result_value)
+    if (
+        result_value.get("ok") is False
+        or listing.get("ok") is False
+        or _tool_result_has_error(result_value)
+    ):
+        return None
+    entries = listing.get("entries")
+    if not isinstance(entries, list):
+        return None
+    preview = []
+    for entry in entries[:6]:
+        if not isinstance(entry, dict):
+            continue
+        label = _compact_tool_result_text(
+            entry.get("read_path") or entry.get("path") or entry.get("name"),
+            limit=96,
+        )
+        if label:
+            if entry.get("type") == "directory" and not label.endswith("/"):
+                label += "/"
+            preview.append(label)
+    if preview:
+        excerpt = "; ".join(preview)
+        if len(entries) > len(preview):
+            excerpt += f"; showing {len(preview)} of {len(entries)} returned entries"
+    elif not entries:
+        excerpt = "No entries returned"
+    else:
+        return None
+    if listing.get("truncated") or listing.get("entries_omitted"):
+        excerpt += "; listing incomplete"
+    return excerpt
+
+
+def _recall_search_outcome_excerpt(event: Any) -> Optional[str]:
+    """Preview only canonical, policy-checked search evidence for this turn."""
+    if (
+        not isinstance(event, dict)
+        or _tool_resolution_status(event.get("status")) != "invoked"
+    ):
+        return None
+    receipt = _validated_data_destination(event.get("result_data_policy"))
+    result = event.get("result")
+    if (
+        receipt is None
+        or not isinstance(result, dict)
+        or _tool_result_has_error(result)
+    ):
+        return None
+    data = _wrapped_tool_result_payload(result)
+
+    def withheld(row: Any) -> bool:
+        if not isinstance(row, dict):
+            return False
+        metadata = row.get("metadata")
+        for part in (row, metadata if isinstance(metadata, dict) else {}):
+            if part.get("ok") is False or part.get("visible") is False:
+                return True
+            if any(
+                part.get(key)
+                for key in (
+                    "hidden",
+                    "private",
+                    "no_store",
+                    "no-store",
+                    "withheld",
+                    "suppressed",
+                    "filtered",
+                    "redacted",
+                    "excluded",
+                    "rag_excluded",
+                    "archived",
+                    "encrypted",
+                )
+            ):
+                return True
+            if "no-store" in str(part.get("cache_control") or "").lower():
+                return True
+            if str(part.get("status") or "").lower() in {
+                "error",
+                "failed",
+                "denied",
+                "cancelled",
+                "timeout",
+                "withheld",
+                "suppressed",
+                "filtered",
+                "private",
+                "redacted",
+            }:
+                return True
+            for key in ("sensitivity", "privacy", "visibility"):
+                classification = str(part.get(key) or "").strip().lower()
+                if classification and classification not in {"mundane", "public"}:
+                    return True
+        return False
+
+    if any(withheld(part) for part in (receipt, result, data)):
+        return None
+    matches = data.get("matches")
+    if not isinstance(matches, list):
+        return None
+    preview = []
+    for row in matches[:12]:
+        if not isinstance(row, dict) or withheld(row):
+            continue
+        source_ref = row.get("source_ref")
+        source_ref = source_ref if isinstance(source_ref, dict) else {}
+        identifier = next(
+            (
+                value
+                for value in (
+                    source_ref.get("key"),
+                    source_ref.get("knowledge_id"),
+                    row.get("key"),
+                    row.get("id"),
+                )
+                if isinstance(value, str) and value.strip()
+            ),
+            None,
+        )
+        source = row.get("source") if isinstance(row.get("source"), str) else None
+        label = _compact_tool_result_text(identifier or source, limit=80)
+        if not label:
+            continue
+        if identifier and source and source != identifier:
+            label = f"{_compact_tool_result_text(source, limit=60)} ({label})"
+        metadata = row.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        classification = (
+            str(row.get("sensitivity") or metadata.get("sensitivity") or "")
+            .strip()
+            .lower()
+        )
+        # Normalized local hits omit sensitivity. Keep their labels, not snippets.
+        if classification in {"mundane", "public"} and isinstance(
+            row.get("snippet"), str
+        ):
+            snippet = _compact_tool_result_text(row["snippet"], limit=100)
+            if snippet:
+                label += f": {snippet}"
+        preview.append(label)
+        if len(preview) == 3:
+            break
+    return "Returned matches: " + "; ".join(preview) if preview else None
+
+
+def _tool_outcome_summary_lines(
+    tools_used: Any, *, max_lines: int = 4, include_recall_search: bool = False
+) -> list[str]:
     if not isinstance(tools_used, list):
         return []
     lines: list[str] = []
@@ -4773,10 +4938,23 @@ def _tool_outcome_summary_lines(tools_used: Any, *, max_lines: int = 4) -> list[
         name = _normalize_tool_name(tool.get("name")) or "tool"
         status_key = _tool_resolution_status(tool.get("status"))
         excerpt = (
-            _recall_value_outcome_excerpt(tool.get("result"))
-            if name == "recall" and status_key == "invoked"
-            else None
-        ) or _tool_result_summary_excerpt(tool.get("result"))
+            (
+                _file_listing_outcome_excerpt(tool.get("result"))
+                if name == "list_dir" and status_key == "invoked"
+                else None
+            )
+            or (
+                _recall_search_outcome_excerpt(tool)
+                if name == "recall" and include_recall_search
+                else None
+            )
+            or (
+                _recall_value_outcome_excerpt(tool.get("result"))
+                if name == "recall" and status_key == "invoked"
+                else None
+            )
+            or _tool_result_summary_excerpt(tool.get("result"))
+        )
         if status_key == "invoked":
             line = f"{name}: {excerpt}" if excerpt else f"{name}: invoked"
         elif status_key in {"error", "timeout", "denied", "cancelled"}:
@@ -7987,6 +8165,9 @@ class GenerateRequest(BaseModel):
     session_id: Optional[str] = None
     thinking: Optional[Union[bool, str, float]] = None
     max_output_tokens: Optional[int] = Field(default=None, ge=1, le=2_000_000)
+    temperature: Optional[float] = Field(
+        default=None, ge=0, le=2, allow_inf_nan=False, strict=True
+    )
     attachments: List[Attachment] = Field(default_factory=list)
     vision_workflow: Optional[str] = "auto"
 
@@ -8029,7 +8210,6 @@ def _resolve_provider_inference_target_or_none(
 @router.post("/llm/generate")
 async def generate(request: Request, payload: GenerateRequest = Body(...)):
     """Generate text using the selected mode and context."""
-    previous_mode = getattr(llm_service, "mode", "api")
     try:
         mode_used = _resolve_request_mode(request, payload.mode)
         session_id = payload.session_id or "default"
@@ -8044,7 +8224,6 @@ async def generate(request: Request, payload: GenerateRequest = Body(...)):
         _require_local_graph_history(
             graph_context.messages, generate_destination, session_id=session_id
         )
-        llm_service.mode = mode_used
         provider_target: Optional[Dict[str, Any]] = None
         effective_mode = mode_used
         effective_model = payload.model
@@ -8059,7 +8238,6 @@ async def generate(request: Request, payload: GenerateRequest = Body(...)):
                 raise HTTPException(status_code=409, detail=str(exc))
             if provider_target:
                 effective_mode = "server"
-                llm_service.mode = "server"
                 resolved_model = provider_target.get("model")
                 if isinstance(resolved_model, str) and resolved_model.strip():
                     effective_model = resolved_model.strip()
@@ -8178,6 +8356,7 @@ async def generate(request: Request, payload: GenerateRequest = Body(...)):
             payload.thinking,
             model=effective_model,
             max_output_tokens=payload.max_output_tokens,
+            temperature=payload.temperature,
         )
         reasoning = generate_kwargs.get("reasoning")
         output_token_limit = generate_kwargs.get("output_token_limit")
@@ -8195,6 +8374,7 @@ async def generate(request: Request, payload: GenerateRequest = Body(...)):
         response = await asyncio.to_thread(
             llm_service.generate,
             payload.prompt,
+            mode=effective_mode,
             session_id=session_id,
             model=effective_model,
             attachments=inline_attachments,
@@ -8288,8 +8468,6 @@ async def generate(request: Request, payload: GenerateRequest = Body(...)):
     except Exception as e:
         detail = str(e or "").strip() or e.__class__.__name__
         raise HTTPException(status_code=500, detail=detail)
-    finally:
-        llm_service.mode = previous_mode
 
 
 @router.get("/llm/local-status")
@@ -11163,13 +11341,12 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                 except Exception:
                     pass
 
-        previous_service_mode = getattr(llm_service, "mode", mode_used)
-        llm_service.mode = effective_mode
         try:
             generate_kwargs = _reasoning_generation_kwargs(
                 chat_request.thinking,
                 model=effective_model,
                 max_output_tokens=chat_request.max_output_tokens,
+                temperature=chat_request.temperature,
             )
             reasoning = generate_kwargs.get("reasoning")
             if reasoning is None:
@@ -11180,6 +11357,7 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                     None if workflow_thinking == "auto" else workflow_thinking,
                     model=effective_model,
                     max_output_tokens=chat_request.max_output_tokens,
+                    temperature=chat_request.temperature,
                 )
                 reasoning = generate_kwargs.get("reasoning")
             output_token_limit = generate_kwargs.get("output_token_limit")
@@ -11206,6 +11384,7 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
             response = await asyncio.to_thread(
                 llm_service.generate,
                 chat_request.message,
+                mode=effective_mode,
                 session_id=session_name,
                 model=effective_model,
                 attachments=effective_attachments,
@@ -11252,6 +11431,7 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                         retry_response = await asyncio.to_thread(
                             llm_service.generate,
                             chat_request.message,
+                            mode=effective_mode,
                             session_id=session_name,
                             model=effective_model,
                             attachments=effective_attachments,
@@ -11333,8 +11513,6 @@ async def _chat_locked(request: Request, chat_request: ChatRequest):
                 )
                 llm_service.set_context(regeneration_original_context, session_name)
             raise
-        finally:
-            llm_service.mode = previous_service_mode
 
         _append_user_turn_to_context()
         tools_used_response = (
@@ -11972,6 +12150,9 @@ class ChatContinueRequest(BaseModel):
     retry_failed_continuation_attempt: Optional[int] = Field(default=None, ge=1)
     thinking: Optional[Union[bool, str, float]] = None
     max_output_tokens: Optional[int] = Field(default=None, ge=1, le=2_000_000)
+    temperature: Optional[float] = Field(
+        default=None, ge=0, le=2, allow_inf_nan=False, strict=True
+    )
     mode: Optional[str] = None
     workflow: Optional[str] = None
     force_tool_review: bool = False
@@ -12598,7 +12779,14 @@ def _legacy_tool_continue_signature_candidates(
 async def chat_continue(request: Request, payload: ChatContinueRequest):
     lock = _chat_continue_lock_for(payload.session_id, payload.message_id)
     async with lock:
-        return await _chat_continue_locked(request, payload)
+        result = await _chat_continue_locked(request, payload)
+    # A provider HTTP 200 can still lead to a partial reply or another tool round.
+    # Private no-store responses bypass this diagnostic entirely.
+    if isinstance(result, ChatResponse) and result.private_memory_answer is None:
+        metadata = result.metadata or {}
+        if not metadata.get("private_memory_history"):
+            log_continuation_outcome(payload.session_id, payload.message_id, metadata)
+    return result
 
 
 def _saved_terminal_tool_event(
@@ -13359,7 +13547,9 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
         )
         stopped_text = existing_text.strip() or fallback_text
         if reason == "tool_continuation_round_limit":
-            outcomes = _tool_outcome_summary_lines(outcome_tool_events)
+            outcomes = _tool_outcome_summary_lines(
+                outcome_tool_events, include_recall_search=True
+            )
             stopped_text = fallback_text
             if outcomes:
                 stopped_text += "\n\nCompleted tool outcomes:\n" + "\n".join(
@@ -13947,13 +14137,12 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 metadata={"continuation": True},
             )
 
-    previous_service_mode = getattr(llm_service, "mode", mode_used)
-    llm_service.mode = effective_mode
     try:
         generate_kwargs = _reasoning_generation_kwargs(
             payload.thinking,
             model=effective_model,
             max_output_tokens=payload.max_output_tokens,
+            temperature=payload.temperature,
         )
         reasoning = generate_kwargs.get("reasoning")
         if reasoning is None:
@@ -13964,6 +14153,7 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 None if workflow_thinking == "auto" else workflow_thinking,
                 model=effective_model,
                 max_output_tokens=payload.max_output_tokens,
+                temperature=payload.temperature,
             )
             reasoning = generate_kwargs.get("reasoning")
         output_token_limit = generate_kwargs.get("output_token_limit")
@@ -13990,6 +14180,7 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
         response = await asyncio.to_thread(
             llm_service.generate,
             [],
+            mode=effective_mode,
             session_id=session_name,
             model=effective_model,
             attachments=continuation_image_attachments,
@@ -14011,8 +14202,6 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             message="The model could not finish the response after the tool completed.",
         )
         raise HTTPException(status_code=500, detail=str(exc))
-    finally:
-        llm_service.mode = previous_service_mode
 
     if _conversation_message_has_later_entries(session_name, payload.message_id):
         return _stopped_continuation_response(
@@ -14324,10 +14513,23 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
             if status_key == "invoked" and _tool_result_has_error(entry.get("result")):
                 status_key = "error"
             excerpt = (
-                _recall_value_outcome_excerpt(entry.get("result"))
-                if tool_name == "recall" and status_key == "invoked"
-                else None
-            ) or _tool_result_excerpt(entry.get("result"))
+                (
+                    _file_listing_outcome_excerpt(entry.get("result"))
+                    if tool_name == "list_dir" and status_key == "invoked"
+                    else None
+                )
+                or (
+                    _recall_search_outcome_excerpt(entry)
+                    if tool_name == "recall"
+                    else None
+                )
+                or (
+                    _recall_value_outcome_excerpt(entry.get("result"))
+                    if tool_name == "recall" and status_key == "invoked"
+                    else None
+                )
+                or _tool_result_excerpt(entry.get("result"))
+            )
             if not excerpt:
                 excerpt = _compact_summary_text(entry.get("error"))
 
@@ -14376,30 +14578,26 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 "propose, or invoke another tool.",
                 metadata={"continuation": True},
             )
-            retry_prev_mode = getattr(llm_service, "mode", mode_used)
-            llm_service.mode = effective_mode
-            try:
-                retry_generate_kwargs = dict(generate_kwargs)
-                retry_generate_kwargs.pop("native_tool_definitions", None)
-                retry_generate_kwargs.pop("tool_executor", None)
-                retry_response = await asyncio.to_thread(
-                    llm_service.generate,
-                    "Using only the completed tool output above, answer the original user's request now in text. Do not request or invoke tools.",
-                    session_id=session_name,
-                    model=effective_model,
-                    attachments=continuation_image_attachments,
-                    response_format=_resolve_route_response_format(
-                        None,
-                        harmony_enabled=_config_allows_harmony_for_model(
-                            request.app.state.config, effective_model
-                        ),
-                        model_name=effective_model,
+            retry_generate_kwargs = dict(generate_kwargs)
+            retry_generate_kwargs.pop("native_tool_definitions", None)
+            retry_generate_kwargs.pop("tool_executor", None)
+            retry_response = await asyncio.to_thread(
+                llm_service.generate,
+                "Using only the completed tool output above, answer the original user's request now in text. Do not request or invoke tools.",
+                mode=effective_mode,
+                session_id=session_name,
+                model=effective_model,
+                attachments=continuation_image_attachments,
+                response_format=_resolve_route_response_format(
+                    None,
+                    harmony_enabled=_config_allows_harmony_for_model(
+                        request.app.state.config, effective_model
                     ),
-                    context=retry_ctx,
-                    **retry_generate_kwargs,
-                )
-            finally:
-                llm_service.mode = retry_prev_mode
+                    model_name=effective_model,
+                ),
+                context=retry_ctx,
+                **retry_generate_kwargs,
+            )
             if isinstance(retry_response, dict):
                 retry_meta = dict(retry_response.get("metadata") or {})
                 retry_meta["retry_without_tools"] = True
@@ -14455,21 +14653,17 @@ async def _chat_continue_locked(request: Request, payload: ChatContinueRequest):
                 "Discovery changed no durable state. If the durable target tool and arguments are available, call it now; claim persistence only after success.",
                 metadata={"post_discovery_action": True},
             )
-            retry_prev_mode = getattr(llm_service, "mode", mode_used)
-            llm_service.mode = effective_mode
-            try:
-                retry_response = await asyncio.to_thread(
-                    llm_service.generate,
-                    [],
-                    session_id=session_name,
-                    model=effective_model,
-                    attachments=continuation_image_attachments,
-                    response_format=response_format,
-                    context=action_ctx,
-                    **generate_kwargs,
-                )
-            finally:
-                llm_service.mode = retry_prev_mode
+            retry_response = await asyncio.to_thread(
+                llm_service.generate,
+                [],
+                mode=effective_mode,
+                session_id=session_name,
+                model=effective_model,
+                attachments=continuation_image_attachments,
+                response_format=response_format,
+                context=action_ctx,
+                **generate_kwargs,
+            )
             if isinstance(retry_response, dict):
                 _restore_provider_tool_names(
                     retry_response,
@@ -24645,7 +24839,8 @@ async def update_settings(request: Request, settings: SettingsRequest):
             safe_set("TRANSFORMER_MODEL", value)
             cfg["transformer_model"] = value
         else:
-            safe_unset("TRANSFORMER_MODEL")
+            # Persist an explicit clear, including when switching to a managed local engine.
+            safe_set("TRANSFORMER_MODEL", "")
             cfg["transformer_model"] = ""
     # Retire legacy local backend toggle (llama.cpp path removed).
     cfg.pop("local_inference_backend", None)
@@ -26739,7 +26934,7 @@ async def get_agent_console(request: Request, memory_review_only: bool = False) 
 
 @router.get("/agents/resources")
 async def get_agent_resources(request: Request) -> dict:
-    """Return per-agent resource summaries (token usage only for now)."""
+    """Return per-agent usage and physical RAM for the machine running Float."""
     state = _ensure_agent_console_state(request.app)
     resources = state.get("resources") if isinstance(state, dict) else {}
     payload: list[dict[str, Any]] = []
@@ -26751,7 +26946,7 @@ async def get_agent_resources(request: Request) -> dict:
             item.setdefault("agent_id", agent_id)
             payload.append(item)
     payload.sort(key=lambda item: item.get("updated_at") or 0, reverse=True)
-    return {"resources": payload}
+    return {"resources": payload, "host_memory": {"system": system_memory_snapshot()}}
 
 
 @router.get("/agents/resources/{agent_id}")

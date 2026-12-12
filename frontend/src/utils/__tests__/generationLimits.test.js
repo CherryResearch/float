@@ -3,13 +3,23 @@ import {
   formatTokenLimit,
   normalizeCustomOutputTokens,
   normalizeOutputTokenMode,
+  normalizeTemperature,
   outputTokenPayload,
   resolveModelCapabilities,
   resolveRuntimeContextWindow,
   selectedOutputTokenLimit,
+  temperaturePayload,
 } from "../generationLimits";
 
 describe("generation limits", () => {
+  it("preserves zero temperature and omits unset or invalid overrides", () => {
+    expect(temperaturePayload(0)).toEqual({ temperature: 0 });
+    expect(temperaturePayload("0.8")).toEqual({ temperature: 0.8 });
+    for (const value of [null, undefined, "", "auto", NaN, Infinity, -1, 2.1, true]) {
+      expect(normalizeTemperature(value)).toBeNull();
+      expect(temperaturePayload(value)).toEqual({});
+    }
+  });
   it("omits an output limit in auto mode", () => {
     expect(normalizeOutputTokenMode("provider")).toBe("auto");
     expect(selectedOutputTokenLimit("auto", 32768)).toBeNull();

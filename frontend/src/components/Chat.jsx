@@ -64,6 +64,8 @@ import {
   toolContinuationResponseMetadata,
 } from "../utils/toolContinuations";
 import { postToolContinuation } from "../utils/chatResponseRecovery";
+import ToolDisplayReceipt from "./ToolDisplayReceipt";
+import { displayReceiptStatus } from "../utils/toolDisplayReceipt";
 import {
   TOOL_REVIEW_ACTION_EVENT,
   normalizeToolReviewAction,
@@ -125,6 +127,7 @@ import {
   resolveModelCapabilities,
   resolveRuntimeContextWindow,
   selectedOutputTokenLimit,
+  temperaturePayload,
 } from "../utils/generationLimits";
 import {
   ATTACHMENT_OUTBOX_TTL_MS,
@@ -2222,12 +2225,21 @@ const getMessageStatusBadge = (msg) => {
   if (status === "error" || meta.tool_continuation_delivery_failed) {
     return { label: "error", tone: "error", title: "Generation ended with an error." };
   }
+  if (isFinalToolContinuation(meta) && !meta.output_truncated) return null;
   if (meta.unresolved_tool_loop) {
     return {
       label: "partial",
       tone: "warn",
       title: "Tool follow-up used fallback output. Review tool outcomes and continue if needed.",
     };
+  }
+  if (status === "partial" && !meta.output_truncated) {
+    const title = meta.continuation_stop_reason === "tool_continuation_round_limit"
+      ? "The tool continuation limit was reached before the answer finished."
+      : meta.continuation_stop_reason === "newer_conversation_turn"
+        ? "The tool follow-up stopped because a newer message was sent."
+        : "The response stopped before a complete answer was available.";
+    return { label: "partial", tone: "warn", title };
   }
   if (meta.tool_response_pending) {
     const tools = resolveMessageTools(msg);
@@ -2427,6 +2439,7 @@ const Chat = ({
   }) => {
   const globalContext = useContext(GlobalContext);
   const state = globalContext?.state || EMPTY_GLOBAL_STATE;
+  const displayReceiptCache = useMemo(() => ({ sessionId: state.sessionId }), [state.sessionId]);
   const setState =
     typeof globalContext?.setState === "function"
       ? globalContext.setState
@@ -2691,15 +2704,12 @@ const Chat = ({
     () => resolveTtsRoute(state.ttsModel, state.voiceModel),
     [state.ttsModel, state.voiceModel],
   );
-  const thinkingPayload = thinkingPayloadForMode(thinkingMode);
-  const outputTokensPayload = outputTokenPayload(
-    outputTokenMode,
-    customOutputTokens,
-  );
-  const generationControlPayload = {
+  const thinkingPayload = useMemo(() => thinkingPayloadForMode(thinkingMode), [thinkingMode]);
+  const generationControlPayload = useMemo(() => ({
     ...thinkingPayload,
-    ...outputTokensPayload,
-  };
+    ...outputTokenPayload(outputTokenMode, customOutputTokens),
+    ...(state.backendMode === "server" ? temperaturePayload(state.temperature) : {}),
+  }), [thinkingPayload, outputTokenMode, customOutputTokens, state.backendMode, state.temperature]);
   const ragPayload = {
     use_rag: textRagEnabled || visionRagEnabled,
     use_text_rag: textRagEnabled,
@@ -7549,6 +7559,7 @@ const Chat = ({
     async (msg, options = {}) => {
       if (!msg || !msg.id) return;
       const submissionSessionId = state.sessionId;
+      if (activeComposerSessionRef.current !== submissionSessionId) return;
       const requestOwner = { messageId: msg.id };
       const retryAttempt = options.retryFailedAttempt;
       let continuationLockKey = "";
@@ -7821,6 +7832,7 @@ const Chat = ({
     buildToolOutcomeResult,
     canApplyOwnedResponse,
     clearActiveRequest,
+    generationControlPayload,
     receivePrivateAnswer,
     setActiveMessageId,
     setState,
@@ -7830,12 +7842,18 @@ const Chat = ({
     state.localModel,
     state.sessionId,
     state.transformerModel,
+    workflowProfile,
   ],
   );
 
   const maybeContinueAfterTools = useCallback(
-    async (msgBase, toolsOverride = null, continueTarget = null) => {
+    async (msgBase, toolsOverride = null, continueTarget = null, requestOwner = latestRequestBySessionRef.current.get(state.sessionId) ?? null) => {
       if (!msgBase || !msgBase.id) return;
+      // A late tool completion must not take over a newer turn in this chat.
+      if ((latestRequestBySessionRef.current.get(state.sessionId) ?? null) !== requestOwner) return;
+      const conversation = currentConversationRef.current || [];
+      const messageIndex = conversation.findIndex((entry) => entry?.id === msgBase.id);
+      if (messageIndex >= 0 && conversation.slice(messageIndex + 1).some((entry) => entry?.role === "user")) return;
       if (isFinalToolContinuation(msgBase.metadata)) return;
       const tools = Array.isArray(toolsOverride) ? toolsOverride : msgBase.tools;
       const messageForContinuation = { ...msgBase, tools };
@@ -7861,6 +7879,33 @@ const Chat = ({
     },
     [canContinueMessage, continueGenerating, state.sessionId],
   );
+
+  const applyToolOutcome = useCallback((sessionId, messageId, outcome, originalTool = outcome) => {
+    if (activeComposerSessionRef.current !== sessionId) return null;
+    const conversation = currentConversationRef.current || [];
+    const currentMessage = conversation.find((entry) => entry?.id === messageId);
+    const originalId = originalTool.id || originalTool.request_id;
+    const stillOwnsTool = (message) => resolveMessageTools(message).some((entry) => originalId
+      ? String(entry.id || entry.request_id || "") === String(originalId)
+      : toolSignature(entry) === toolSignature(originalTool));
+    if (!currentMessage || !stillOwnsTool(currentMessage)) return null;
+    const mergeOutcome = (message) => stillOwnsTool(message) ? ({
+      ...message,
+      tools: mergeToolEntries(resolveMessageTools(message), [outcome], message.metadata, { includeInlineMetadata: false }),
+    }) : message;
+    const nextMessage = mergeOutcome(currentMessage);
+    // Approvals can finish together before React renders. Publish each outcome
+    // immediately so the last completion sees the whole resolved tool batch.
+    currentConversationRef.current = conversation.map((entry) => entry === currentMessage ? nextMessage : entry);
+    setState((prev) => {
+      if (prev.sessionId !== sessionId) return prev;
+      return {
+        ...prev,
+        conversation: (prev.conversation || []).map((entry) => entry?.id === messageId ? mergeOutcome(entry) : entry),
+      };
+    });
+    return nextMessage;
+  }, [setState]);
 
   useEffect(() => {
     if (loading || isStreaming) return;
@@ -8240,7 +8285,7 @@ const Chat = ({
     [handleInlineToolClick],
   );
 
-  const renderContent = (msg, idx, toolsForRender = null) => {
+  const renderContent = (msg, idx, toolsForRender = null, markAnswerBody = false) => {
     const rawText =
       typeof msg?.text === "string"
         ? msg.text
@@ -8348,6 +8393,7 @@ const Chat = ({
       return (
         <div
           className="markdown-body"
+          data-tool-answer-body={markAnswerBody ? "" : undefined}
           dangerouslySetInnerHTML={{ __html: html }}
           onClick={handleInlineToolClick}
           onKeyDown={handleInlineToolKeyDown}
@@ -10345,6 +10391,10 @@ const Chat = ({
                 })
               : null;
           const messageId = msg?.id || msg?.message_id || null;
+          const receiptStatus = isAssistantMessage && msg === conversationMessages.at(-1) &&
+            !isRegeneratingMessage && !loading && !isStreaming &&
+            !(privateAnswer?.messageId === messageId && privateAnswer?.sessionId === state.sessionId) &&
+            displayReceiptStatus(displayMsg, resolvedTools);
           const subchatLinks =
             messageId &&
             subchatLinksByMessage &&
@@ -10355,11 +10405,11 @@ const Chat = ({
             <React.Fragment key={fragmentKey}>
               <div
               ref={(el) => {
-                if (msg && msg.id) {
+                if (messageId) {
                   if (el) {
-                    messageRefs.current[msg.id] = el;
+                    messageRefs.current[messageId] = el;
                   } else {
-                    delete messageRefs.current[msg.id];
+                    delete messageRefs.current[messageId];
                   }
                 }
               }}
@@ -10411,7 +10461,13 @@ const Chat = ({
                   : null
                 : isRegeneratingMessage
                   ? null
-                  : renderContent(displayMsg, idx, resolvedTools)}
+                  : renderContent(displayMsg, idx, resolvedTools, isAssistantMessage)}
+              {receiptStatus && (
+                <ToolDisplayReceipt rows={messageRefs} cache={displayReceiptCache}
+                  sessionId={state.sessionId} messageId={messageId} status={receiptStatus}
+                  toolCount={resolvedTools.length} turn={displayMsg}
+                  userTurn={conversationMessages.findLast((entry) => entry?.role === "user" || entry?.role === "human")} />
+              )}
               {privateAnswer && !isRegeneratingMessage && privateAnswer.messageId === messageId &&
                 privateAnswer.sessionId === state.sessionId && (
                 <section className="private-history-answer" aria-label="Private memory answer">
@@ -10733,6 +10789,7 @@ const Chat = ({
                       const resp = await axios.post("/api/tools/invoke", payload);
                       return { result: resp?.data?.result, status: "invoked" };
                     } catch (err) {
+                      if (activeComposerSessionRef.current !== sessionIdForTool) return;
                       console.error("Tool invoke failed", err);
                       const detail =
                         err?.response?.data?.detail ||
@@ -10760,6 +10817,7 @@ const Chat = ({
                     overrideName,
                     continueTarget,
                   ) => {
+                    const requestOwner = latestRequestBySessionRef.current.get(sessionIdForTool) ?? null;
                     const outcome = await invokeDirect(overrideArgs, overrideName);
                     if (!outcome || typeof outcome.result === "undefined") return;
                     const resolvedName = (overrideName || toolName || "").trim() || toolName;
@@ -10772,28 +10830,9 @@ const Chat = ({
                       result: outcome.result,
                       status: outcome.status || "invoked",
                     };
-                    const baseTools = resolveMessageTools(msg);
-                    const toolsForContinue = mergeToolEntries(
-                      baseTools,
-                      [toolWithResult],
-                      msg.metadata,
-                    );
-                    setState((prev) => {
-                      const updated = Array.isArray(prev.conversation)
-                        ? [...prev.conversation]
-                        : [];
-                      const mIdx = updated.findIndex((m) => m && m.id === chainTarget);
-                      if (mIdx === -1) return prev;
-                      const msgEntry = { ...(updated[mIdx] || {}) };
-                      msgEntry.tools = toolsForContinue;
-                      updated[mIdx] = msgEntry;
-                      return { ...prev, conversation: updated };
-                    });
-                    await maybeContinueAfterTools(
-                      { ...msg, tools: toolsForContinue },
-                      toolsForContinue,
-                      continueTarget,
-                    );
+                    const updatedMessage = applyToolOutcome(sessionIdForTool, chainTarget, toolWithResult, tool);
+                    if (!updatedMessage) return;
+                    await maybeContinueAfterTools(updatedMessage, updatedMessage.tools, continueTarget, requestOwner);
                   };
                   const resolveRoutingContinueTarget = (candidateArgs = baselineArgs) => {
                     if (toolName !== "route_to_local_model") return null;
@@ -10821,6 +10860,7 @@ const Chat = ({
                     overrideName,
                     continueTarget,
                   ) => {
+                    const requestOwner = latestRequestBySessionRef.current.get(sessionIdForTool) ?? null;
                     try {
                       if (requestId) {
                         const effectiveArgs =
@@ -10843,35 +10883,15 @@ const Chat = ({
                         const returnedStatus = normalizeToolStatus(returnedStatusRaw);
                         const returnedResult =
                           typeof resp?.data?.result !== "undefined" ? resp.data.result : undefined;
-                        if (returnedStatus) {
-                          setState((prev) => {
-                            const updated = Array.isArray(prev.conversation)
-                              ? [...prev.conversation]
-                              : [];
-                            const mIdx = updated.findIndex((m) => m && m.id === chainTarget);
-                            if (mIdx === -1) return prev;
-                            const msgEntry = { ...(updated[mIdx] || {}) };
-                            const existingTools = Array.isArray(msgEntry.tools)
-                              ? [...msgEntry.tools]
-                              : [];
-                            const tIdx = existingTools.findIndex((t) => {
-                              if (!t || typeof t !== "object") return false;
-                              const rawId = t.id || t.request_id || null;
-                              return rawId ? String(rawId) === String(requestId) : false;
-                            });
-                            if (tIdx === -1) return prev;
-                            existingTools[tIdx] = {
-                              ...existingTools[tIdx],
-                              status: returnedStatus,
-                              ...(typeof returnedResult !== "undefined"
-                                ? { result: returnedResult }
-                                : {}),
-                            };
-                            msgEntry.tools = existingTools;
-                            updated[mIdx] = msgEntry;
-                            return { ...prev, conversation: updated };
-                          });
-                        }
+                        if (activeComposerSessionRef.current !== sessionIdForTool) return;
+                        const toolWithResult = {
+                          ...(tool || {}), id: requestId, name: payload.name,
+                          args: effectiveArgs ?? baselineArgs ?? {},
+                          ...(typeof returnedResult !== "undefined" ? { result: returnedResult } : {}),
+                          status: returnedStatus || tool.status,
+                        };
+                        const updatedMessage = applyToolOutcome(sessionIdForTool, chainTarget, toolWithResult, tool);
+                        if (!updatedMessage) return;
                         if (returnedStatus === "error") {
                           const detail = (() => {
                             if (resp?.data?.error) return resp.data.error;
@@ -10897,26 +10917,11 @@ const Chat = ({
                           "complete",
                         ]);
                         if (returnedStatus && resolvedStatuses.has(returnedStatus)) {
-                          const toolWithResult = {
-                            ...(tool || {}),
-                            id: requestId,
-                            name: payload.name,
-                            args: effectiveArgs ?? baselineArgs ?? {},
-                            ...(typeof returnedResult !== "undefined"
-                              ? { result: returnedResult }
-                              : {}),
-                            status: returnedStatus || "invoked",
-                          };
-                          const baseTools = resolveMessageTools(msg);
-                          const toolsForContinue = mergeToolEntries(
-                            baseTools,
-                            [toolWithResult],
-                            msg.metadata,
-                          );
                           await maybeContinueAfterTools(
-                            { ...msg, tools: toolsForContinue },
-                            toolsForContinue,
+                            updatedMessage,
+                            updatedMessage.tools,
                             continueTarget || resolveRoutingContinueTarget(effectiveArgs),
+                            requestOwner,
                           );
                         }
                       } else if (decision === "accept") {
@@ -10929,28 +10934,13 @@ const Chat = ({
                             result: outcome.result,
                             status: outcome.status || "invoked",
                           };
-                          const baseTools = resolveMessageTools(msg);
-                          const toolsForContinue = mergeToolEntries(
-                            baseTools,
-                            [toolWithResult],
-                            msg.metadata,
-                          );
-                          setState((prev) => {
-                            const updated = Array.isArray(prev.conversation)
-                              ? [...prev.conversation]
-                              : [];
-                            const mIdx = updated.findIndex((m) => m && m.id === chainTarget);
-                            if (mIdx === -1) return prev;
-                            const msgEntry = { ...(updated[mIdx] || {}) };
-                            msgEntry.tools = toolsForContinue;
-                            updated[mIdx] = msgEntry;
-                            return { ...prev, conversation: updated };
-                          });
+                          const updatedMessage = applyToolOutcome(sessionIdForTool, chainTarget, toolWithResult, tool);
+                          if (!updatedMessage) return;
                           await maybeContinueAfterTools(
-                            { ...msg, tools: toolsForContinue },
-                            toolsForContinue,
-                            continueTarget ||
-                              resolveRoutingContinueTarget(overrideArgs ?? baselineArgs),
+                            updatedMessage,
+                            updatedMessage.tools,
+                            continueTarget || resolveRoutingContinueTarget(overrideArgs ?? baselineArgs),
+                            requestOwner,
                           );
                         }
                       } else if (decision === "deny" && localDenyAllowed) {
@@ -10986,6 +10976,7 @@ const Chat = ({
                         });
                       }
                     } catch (err) {
+                      if (activeComposerSessionRef.current !== sessionIdForTool) return;
                       console.error("Tool decision failed", err);
                       const detail =
                         err?.response?.data?.detail ||

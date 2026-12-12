@@ -2,6 +2,47 @@ import sys
 from types import SimpleNamespace
 
 
+def test_runtime_selection_tracks_destination_and_keeps_existing_maya_preset():
+    from app.routers.provider import create_provider_router
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    url = "http://127.0.0.1:18000/v1"
+    app = FastAPI()
+    app.include_router(create_provider_router(None))
+    app.state.config = {
+        "mode": "server",
+        "server_url": url,
+        "server_preset_id": "custom-inkling",
+        "transformer_model": "inkling-2-mini",
+        "api_key": "fixture-secret",
+        "server_presets": [
+            {"id": "custom-inkling", "name": "My Inkling", "base_url": url}
+        ],
+    }
+    with TestClient(app) as client:
+
+        def read():
+            response = client.get("/llm/runtime/selection")
+            response.raise_for_status()
+            assert "fixture-secret" not in response.text
+            return response.json()
+
+        selected = read()
+        assert selected["engine"] == "My Inkling" and selected["maya_candidate"]
+        assert selected["model"] == "inkling-2-mini"
+        app.state.config.update(mode="api", api_model="cloud-model")
+        assert read() == {
+            "mode": "api",
+            "engine": "Cloud API",
+            "provider": "",
+            "model": "cloud-model",
+            "maya_candidate": False,
+        }
+        app.state.config.update(mode="server", server_preset_id="maya-inkling-local")
+        assert read()["provider"] == "maya"
+
+
 def test_builtin_presets_include_tinker_and_warn_for_manual_grok_targets(monkeypatch):
     from app.server_presets import (
         GROK_TRUST_WARNING,

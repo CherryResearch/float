@@ -134,6 +134,9 @@ class ChatRequest(BaseModel):
     patience: Optional[int] = 1
     thinking: Optional[Union[bool, str, float]] = None
     max_output_tokens: Optional[int] = Field(default=None, ge=1, le=2_000_000)
+    temperature: Optional[float] = Field(
+        default=None, ge=0, le=2, allow_inf_nan=False, strict=True
+    )
     workflow: Optional[str] = None
     modules: List[str] = Field(default_factory=list)
     context: Optional[ModelContext] = None

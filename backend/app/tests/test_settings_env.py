@@ -90,6 +90,38 @@ def test_mode_setting_updates_config_and_rejects_invalid_values(client):
     assert client.app.state.config["mode"] == "local"
 
 
+def test_engine_switch_preserves_server_default_across_restart(
+    client, tmp_path, monkeypatch
+):
+    from app.config import load_config
+    from dotenv import dotenv_values
+
+    for preset, url, model in (
+        ("maya-inkling-local", "http://127.0.0.1:18000/v1", "inkling-2-mini"),
+        ("lm-studio-local", "http://127.0.0.1:1234/v1", "fixture-local"),
+        ("maya-inkling-local", "http://127.0.0.1:18000/v1", ""),
+    ):
+        response = client.post(
+            "/settings",
+            json={
+                "mode": "server",
+                "server_preset_id": preset,
+                "server_url": url,
+                "transformer_model": model,
+            },
+        )
+        assert response.status_code == 200
+        selection = client.get("/llm/runtime/selection").json()
+        assert selection["model"] == model
+        assert selection["maya_candidate"] == (preset == "maya-inkling-local")
+    persisted = dotenv_values(tmp_path / ".env")
+    assert persisted["MODE"] == "server" and persisted["TRANSFORMER_MODEL"] == ""
+    monkeypatch.setenv("MODE", "server")
+    monkeypatch.setenv("FLOAT_DATA_DIR", str(tmp_path / "fresh-runtime"))
+    monkeypatch.delenv("TRANSFORMER_MODEL", raising=False)
+    assert load_config()["transformer_model"] == ""
+
+
 def test_image_caption_settings_are_explicit_and_use_supported_cloud_default(client):
     initial = client.get("/settings")
     assert initial.status_code == 200

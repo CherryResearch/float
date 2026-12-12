@@ -76,6 +76,9 @@ describe("Full Auto tool loop", () => {
   }
 
   beforeEach(() => {
+    mockState.backendMode = "api";
+    delete mockState.temperature;
+    delete mockState.transformerModel;
     wsInstances.length = 0;
     setStateMock.mockClear();
     axiosMocks.post.mockReset();
@@ -133,6 +136,9 @@ describe("Full Auto tool loop", () => {
   });
 
   test("retries auto-continue after an in-flight continue finishes", async () => {
+    mockState.backendMode = "server";
+    mockState.transformerModel = "inkling-2-mini";
+    mockState.temperature = 0.35;
     const firstContinue = deferred();
     let continueCalls = 0;
 
@@ -190,6 +196,9 @@ describe("Full Auto tool loop", () => {
     await waitFor(() =>
       expect(axiosMocks.post.mock.calls.filter(([url]) => url === "/api/chat/continue")).toHaveLength(1),
     );
+    expect(axiosMocks.post.mock.calls.find(([url]) => url === "/api/chat/continue")[1]).toMatchObject({
+      mode: "server", model: "inkling-2-mini", temperature: 0.35,
+    });
 
     await act(async () => {
       ws.emit({

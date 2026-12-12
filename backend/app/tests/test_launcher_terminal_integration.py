@@ -116,15 +116,14 @@ def runtime(launcher, monkeypatch, tmp_path):
     console.popen.side_effect = popen
     monkeypatch.setattr(launcher, "LauncherConsole", MagicMock(return_value=console))
 
-    def run(*flags, expected_exit=0):
+    def run(*flags, expected_exit=0, background_defaults=False):
         monkeypatch.setattr(
             sys,
             "argv",
             [
                 "float",
                 "--no-open",
-                "--no-worker",
-                "--no-redis",
+                *([] if background_defaults else ["--no-worker", "--no-redis"]),
                 "--backend-host",
                 "127.0.0.1",
                 "--backend-port",
@@ -209,6 +208,35 @@ def test_missing_npm_removes_frontend_link(runtime, monkeypatch):
         ui_url=None, api_url="http://127.0.0.1:8123", dev=False
     )
     assert set(runtime.processes) == {"backend"}
+
+
+@pytest.mark.parametrize(
+    "flags, diagnostic",
+    [
+        ([], True),
+        (["--with-worker"], False),
+        (["--with-redis"], False),
+        (["--agents"], False),
+    ],
+)
+def test_automatic_background_fallback_is_status_only_but_explicit_failure_is_visible(
+    runtime, monkeypatch, flags, diagnostic
+):
+    compose = MagicMock(return_value=False)
+    monkeypatch.setattr(runtime.launcher, "_run_compose_service", compose)
+    monkeypatch.setattr(runtime.launcher, "_can_connect", lambda *args, **kwargs: False)
+    monkeypatch.setattr(runtime.launcher, "_broker_reachable", lambda _: False)
+    runtime.run(*flags, background_defaults=True)
+    assert compose.call_args.kwargs["diagnostic"] is diagnostic
+    warnings = [
+        call
+        for call in runtime.console.log.call_args_list
+        if "Could not start Redis" in call.args[0]
+        or "Skipping worker startup" in call.args[0]
+    ]
+    assert len(warnings) == 2
+    assert all(call.kwargs["diagnostic"] is diagnostic for call in warnings)
+    runtime.console.set_jobs_status.assert_called_with("offline")
 
 
 def test_startup_failure_terminates_started_service_and_restores_terminal(runtime):

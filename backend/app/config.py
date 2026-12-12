@@ -277,6 +277,7 @@ def _normalize_rag_clip_model(value: str) -> str:
 
 
 def load_config():
+    mode = os.getenv("MODE", "api").strip().lower() or "api"
     harmony_format_mode = _harmony_format_mode_from_env()
     harmony_format = harmony_format_mode != "disabled"
     dev_mode = os.getenv("FLOAT_DEV_MODE", "false").lower() == "true"
@@ -335,7 +336,7 @@ def load_config():
         # OpenTelemetry OTLP config (optional)
         "otlp_endpoint": os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
         "otlp_headers": os.getenv("OTEL_EXPORTER_OTLP_HEADERS", ""),
-        "mode": os.getenv("MODE", "api").strip().lower() or "api",
+        "mode": mode,
         # OpenAI Responses API endpoint (preferred over legacy Chat Completions)
         "api_url": _env_or_default("EXTERNAL_API_URL", DEFAULT_OPENAI_API_URL),
         # Use OPENAI_API_KEY if set, otherwise fall back to API_KEY
@@ -349,7 +350,10 @@ def load_config():
         ),  # maybe 1234 unless its proxied
         "dynamic_model": os.getenv("DYNAMIC_MODEL", "mistral"),
         "dynamic_port": int(os.getenv("DYNAMIC_PORT", "11434")),
-        "transformer_model": os.getenv("TRANSFORMER_MODEL", "gpt-oss-20b"),
+        # In Server mode an empty selection delegates to the endpoint's default.
+        "transformer_model": os.getenv(
+            "TRANSFORMER_MODEL", "" if mode == "server" else "gpt-oss-20b"
+        ),
         "local_provider": os.getenv("LOCAL_PROVIDER", "lmstudio").strip().lower()
         or "lmstudio",
         "local_provider_mode": os.getenv("LOCAL_PROVIDER_MODE", "local-managed")

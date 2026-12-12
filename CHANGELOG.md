@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-11 alpha patch
+
+- The launcher keeps health and resource readings in a fixed terminal header. The runtime card opens engine and model settings, including a local Maya preset for sharing Inkling with a standalone terminal.
+- Inline tool approvals can finish in either order and continue the chat once with both results. A late approval from an older turn or another chat no longer interrupts the newer reply.
+- When a model cannot finish a reply after a directory listing, the partial reply includes returned names and indicates an incomplete listing. Chat marks stopped tool turns as partial. Follow-up instructions distinguish memory references from paths the file reader can open.
+- Each model request keeps its selected backend mode through generation, including tool follow-ups. Overlapping requests can use different modes without changing one another's transport.
+- Chat records whether a visible tool reply showed an empty answer, a recognized count-only summary, or other text. The observation contains no message text. The local chat log now rotates at 8 MiB and keeps one previous file.
+- A quick local check verifies ordinary chat, an approved Workspace lookup and recovery of the saved answer. Run `poetry run python scripts/chat_smoke.py` with Inkling loaded in Maya.
+
 ## 2026-12-04 alpha patch
 
 - Made tool conversations more resilient to interrupted requests, repeated
